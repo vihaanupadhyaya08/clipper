@@ -2,12 +2,6 @@
 """
 ClipForge: video in -> vertical Short with Gemini-picked scenes + Gemini voiceover.
 
-Setup:
-    pip install google-genai
-    install FFmpeg (https://ffmpeg.org) and make sure `ffmpeg` works in a terminal
-    get a free key at https://aistudio.google.com/apikey
-    set it:  export GEMINI_API_KEY="your_key"      (Windows: set GEMINI_API_KEY=your_key)
-
 Usage:
     python clipforge.py movie.mp4
     python clipforge.py movie.mp4 --target 45 --voice Puck --style "dramatic trailer narrator"
@@ -18,8 +12,9 @@ from pathlib import Path
 from google import genai
 from google.genai import types
 
-ANALYSIS_MODEL = "gemini-2.5-flash"
-TTS_MODEL = "gemini-2.5-flash-preview-tts"
+ANALYSIS_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts",
+              "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"]
 
 
 def run(cmd, cwd=None):
@@ -81,11 +76,21 @@ Return ONLY JSON: an object with keys:
   "description": 2 short sentences plus 3 hashtags (include #shorts),
   "scenes": a list of objects with keys "start", "end" (format MM:SS) and "narration"."""
 
-    resp = client.models.generate_content(
-        model=ANALYSIS_MODEL,
-        contents=[f, prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
+    resp, last = None, None
+    for model in ANALYSIS_MODELS:
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=[f, prompt],
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            print(f"Scene picking model: {model}")
+            break
+        except Exception as e:
+            last = e
+            print(f"Model {model} failed: {str(e)[:150]}")
+    if resp is None:
+        raise last
     try:
         client.files.delete(name=f.name)
     except Exception:
@@ -97,26 +102,43 @@ Return ONLY JSON: an object with keys:
 
 
 def tts(client, text, voice, style, out_wav):
-    resp = client.models.generate_content(
-        model=TTS_MODEL,
-        contents=f"Say this in a {style} voice, with natural pacing and emotion: {text}",
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
-                )
-            ),
-        ),
-    )
-    pcm = resp.candidates[0].content.parts[0].inline_data.data
-    with wave.open(str(out_wav), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(24000)
-        w.writeframes(pcm)
-    with wave.open(str(out_wav), "rb") as w:
-        return w.getnframes() / w.getframerate()
+    last = None
+    for model in list(TTS_MODELS):
+        try:
+            if "3.8" in model:
+                contents = text  # 3.8 models read the text word for word
+            else:
+                contents = f"Say this in a {style} voice, with natural pacing and emotion: {text}"
+            resp = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_modalities=["AUDIO"],
+                    speech_config=types.SpeechConfig(
+                        voice_config=types.VoiceConfig(
+                            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+                        )
+                    ),
+                ),
+            )
+            data = resp.candidates[0].content.parts[0].inline_data.data
+            if data[:4] == b"RIFF":  # already a WAV file
+                Path(out_wav).write_bytes(data)
+            else:  # raw 16-bit PCM, 24 kHz, mono
+                with wave.open(str(out_wav), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(24000)
+                    w.writeframes(data)
+            with wave.open(str(out_wav), "rb") as w:
+                dur = w.getnframes() / w.getframerate()
+            TTS_MODELS.remove(model)
+            TTS_MODELS.insert(0, model)  # remember the one that works
+            return dur
+        except Exception as e:
+            last = e
+            print(f"  Voice model {model} failed: {str(e)[:150]}")
+    raise last
 
 
 def srt_time(t):

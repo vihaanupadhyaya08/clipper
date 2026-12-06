@@ -1,0 +1,119 @@
+name: ClipForge
+
+on:
+  push:
+    paths:
+      - "input/**"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Direct link or Google Drive link to a video (optional)"
+        required: false
+      target:
+        description: "Target length in seconds"
+        default: "45"
+      voice:
+        description: "Gemini voice (Kore, Puck, Charon, Fenrir, Aoede...)"
+        default: "Kore"
+      style:
+        description: "Narration style"
+        default: "gripping, energetic storyteller"
+      privacy:
+        description: "YouTube privacy (private, unlisted, public)"
+        default: "private"
+
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Get video from release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p work_in
+          gh release download "$TAG" --dir work_in \
+            --pattern '*.mp4' --pattern '*.mkv' --pattern '*.mov' \
+            --pattern '*.avi' --pattern '*.webm' --pattern '*.m4v'
+          ls -la work_in
+
+      - name: Get video from input folder or link
+        if: github.event_name != 'release'
+        env:
+          VIDEO_URL: ${{ inputs.video_url }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          mkdir -p work_in
+          if [ -n "$VIDEO_URL" ]; then
+            if echo "$VIDEO_URL" | grep -q "drive.google.com"; then
+              gdown --fuzzy "$VIDEO_URL" -O work_in/video.mp4
+            else
+              curl -L --fail -o work_in/video.mp4 "$VIDEO_URL"
+            fi
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              RANGE="$BEFORE $GITHUB_SHA"
+            else
+              RANGE="$GITHUB_SHA~1 $GITHUB_SHA"
+            fi
+            git diff --name-only --diff-filter=AM $RANGE -- input/ \
+              | grep -iE '\.(mp4|mkv|mov|avi|webm|m4v)$' \
+              | while read -r f; do cp "$f" work_in/; done || true
+          fi
+          ls -la work_in
+
+      - name: Run ClipForge
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TARGET: ${{ inputs.target || '45' }}
+          VOICE: ${{ inputs.voice || 'Kore' }}
+          STYLE: ${{ inputs.style || 'gripping, energetic storyteller' }}
+        run: |
+          shopt -s nullglob
+          mkdir -p output
+          files=(work_in/*)
+          if [ ${#files[@]} -eq 0 ]; then echo "No videos found."; exit 1; fi
+          for f in "${files[@]}"; do
+            name=$(basename "${f%.*}")
+            python clipforge.py "$f" --target "$TARGET" --voice "$VOICE" --style "$STYLE" --out "output/${name}_short.mp4"
+          done
+
+      - name: Upload to YouTube
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
+        run: |
+          if [ -z "$YT_REFRESH_TOKEN" ]; then
+            echo "YouTube secrets not set - skipping upload."
+            exit 0
+          fi
+          for f in output/*.mp4; do
+            python upload_youtube.py "$f" "$PRIVACY"
+          done
+
+      - name: Save result
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts
+          path: output/*.mp4
+          retention-days: 30

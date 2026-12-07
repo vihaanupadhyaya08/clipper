@@ -1,3 +1,2 @@
 # One movie link per line: YouTube, Google Drive ("Anyone with the link") or a direct file link.
-# Lines starting with # are ignored. ClipForge takes the first unfinished 
-https://youtu.be/j5GxlFxdcbQ?si=r0RYCAtMVp4jgUte
+# Lines starting with # are ignored. ClipForge takes 

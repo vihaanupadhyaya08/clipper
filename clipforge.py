@@ -31,15 +31,29 @@ TTS_MODELS = [
     "gemini-3.1-flash-tts-preview",
     "gemini-2.5-flash-preview-tts",
 ]
-# Short backoffs + jitter so transient 429/503s fail over to backup models quickly
-RETRY_WAITS = [2, 5, 10]
+# Longer exponential backoffs + jitter so 429/503 quota windows recover
+RETRY_WAITS = [5, 15, 30, 60]
+
+
+def log(msg):
+    print(msg, flush=True)
 
 
 # ---------------------------------------------------------------- helpers
-def run(cmd, cwd=None):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+def run(cmd, cwd=None, timeout_sec=300):
+    try:
+        r = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        log(f"Command timed out after {timeout_sec}s: {' '.join(cmd[:6])}")
+        raise RuntimeError(f"Command timed out: {' '.join(cmd[:4])} ...")
     if r.returncode != 0:
-        print(r.stderr[-1500:])
+        log(r.stderr[-1500:])
         raise RuntimeError(f"Command failed: {' '.join(cmd[:4])} ...")
     return r.stdout
 
@@ -63,7 +77,7 @@ def video_duration(path):
     out = run([
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=nw=1:nk=1", str(path)
-    ])
+    ], timeout_sec=60)
     return float(out.strip())
 
 
@@ -71,13 +85,13 @@ def transient(msg):
     msg = str(msg)
     return any(k in msg for k in (
         "429", "500", "503", "504", "RESOURCE_EXHAUSTED",
-        "UNAVAILABLE", "overloaded", "high demand", "DEADLINE", "timed out"
+        "UNAVAILABLE", "overloaded", "high demand", "DEADLINE", "timed out", "timeout"
     ))
 
 
 def sleep_with_jitter(base_wait):
-    delay = base_wait + random.uniform(0.2, 1.5)
-    print(f"  waiting {delay:.1f}s and retrying...")
+    delay = base_wait + random.uniform(0.5, 2.5)
+    log(f"  waiting {delay:.1f}s and retrying...")
     time.sleep(delay)
 
 
@@ -87,7 +101,7 @@ def make_proxy(src, dst, start, dur):
         "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
         "-vf", "scale=-2:360,fps=2", "-c:v", "libx264", "-crf", "34", "-preset", "ultrafast",
         "-c:a", "aac", "-b:a", "48k", "-ac", "1", str(dst)
-    ])
+    ], timeout_sec=300)
 
 
 # ---------------------------------------------------------------- analysis
@@ -119,34 +133,33 @@ def generate_json(client, contents):
                         return ask(client, model, contents, False)
                     except Exception as e2:
                         last = e2
-                print(f"  {model} failed: {str(last)[:150]}")
+                log(f"  {model} failed: {str(last)[:150]}")
                 if not transient(last):
                     break
-                # After 2 retries on the primary model, move to fallback model
                 if model == ANALYSIS_MODELS[0] and idx >= 2:
                     break
     raise last
 
 
-def wait_for_file_active(client, file_obj, max_wait=120):
+def wait_for_file_active(client, file_obj, max_wait=180):
     deadline = time.monotonic() + max_wait
     poll = 2.0
     while file_obj.state.name == "PROCESSING":
         if time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for uploaded video to finish processing.")
         time.sleep(poll)
-        poll = min(5.0, poll * 1.25)
+        poll = min(6.0, poll * 1.25)
         file_obj = client.files.get(name=file_obj.name)
     return file_obj
 
 
 def analyse_chunk(client, proxy, offset, length, idx, total_chunks, per_chunk, target, style):
-    print(f"Uploading part {idx}/{total_chunks} to Gemini...")
+    log(f"Uploading part {idx}/{total_chunks} to Gemini...")
     f = client.files.upload(file=str(proxy))
     try:
         f = wait_for_file_active(client, f)
         if f.state.name != "ACTIVE":
-            print("  Gemini could not process this part - skipping it.")
+            log("  Gemini could not process this part - skipping it.")
             return []
 
         prompt = f"""You are a viral short-form video editor.
@@ -182,7 +195,7 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
     try:
         data = json.loads(text)
     except Exception:
-        print("  Could not read Gemini's answer for this part - skipping it.")
+        log("  Could not read Gemini's answer for this part - skipping it.")
         return []
     items = data if isinstance(data, list) else data.get("shorts", [])
 
@@ -211,7 +224,7 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
             "score": score,
             "scenes": scenes,
         })
-    print(f"  found {len(out)} moments in part {idx}")
+    log(f"  found {len(out)} moments in part {idx}")
     return out
 
 
@@ -287,12 +300,13 @@ def tts(client, text, voice, style, out_wav):
             with wave.open(str(out_wav), "rb") as w:
                 dur = w.getnframes() / w.getframerate()
 
-            TTS_MODELS.remove(model)
-            TTS_MODELS.insert(0, model)
+            if model in TTS_MODELS:
+                TTS_MODELS.remove(model)
+                TTS_MODELS.insert(0, model)
             return dur
         except Exception as e:
             msgs.append(f"{model}: {str(e)[:150]}")
-            print(f"  Voice model {model} failed: {str(e)[:150]}")
+            log(f"  Voice model {model} failed: {str(e)[:150]}")
     raise RuntimeError(" | ".join(msgs))
 
 
@@ -350,14 +364,20 @@ def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume):
         "-i", str(wav), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
         "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-r", "30",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)
-    ], cwd=work)
+    ], cwd=work, timeout_sec=300)
 
 
 def process_scene(client, src, sc, n, j, work, args, total_len):
-    print(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
+    log(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
     wav = work / f"s{n}_{j}.wav"
     srt = work / f"s{n}_{j}.srt"
     seg = work / f"seg{n}_{j}.mp4"
+    # Checkpoint: skip if segment already rendered non-empty
+    if seg.exists() and seg.stat().st_size > 0:
+        log(f"  scene {j + 1}: already rendered, skipping.")
+        return j, seg
+    # Pace slightly to avoid bursting TTS quota across parallel workers
+    time.sleep(0.5 * j)
     try:
         ndur = speak(client, sc["narration"], args.voice, args.style, wav)
         start = max(0.0, sc["start"])
@@ -373,7 +393,7 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
 
 def build_short(client, src, short, n, work, out_file, args, total_len):
     rendered = {}
-    max_workers = min(len(short["scenes"]), os.cpu_count() or 2, 4)
+    max_workers = min(len(short["scenes"]), os.cpu_count() or 2, 2)
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [
             pool.submit(process_scene, client, src, sc, n, j, work, args, total_len)
@@ -390,7 +410,7 @@ def build_short(client, src, short, n, work, out_file, args, total_len):
         run([
             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path.name,
             "-c", "copy", str(out_file)
-        ], cwd=work)
+        ], cwd=work, timeout_sec=180)
     finally:
         list_path.unlink(missing_ok=True)
         for seg in ordered_segs:
@@ -403,7 +423,7 @@ def main():
     ap.add_argument("video")
     ap.add_argument("--target", type=int, default=45, help="length of each Short in seconds")
     ap.add_argument("--max-shorts", type=int, default=6, help="most Shorts to make from this movie")
-    ap.add_argument("--chunk-min", type=float, default=20, help="minutes of movie Gemini watches at once")
+    ap.add_argument("--chunk-min", type=float, default=10, help="minutes of movie Gemini watches at once")
     ap.add_argument("--voice", default="Kore",
                     help="Gemini voice: Kore, Puck, Charon, Fenrir, Aoede, Leda, Orus, Zephyr...")
     ap.add_argument("--style", default="gripping, energetic storyteller", help="narration/voice style")
@@ -423,7 +443,7 @@ def main():
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(exist_ok=True)
     total_len = video_duration(src)
-    print(f"Movie length: {hms(total_len)}")
+    log(f"Movie length: {hms(total_len)}")
 
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"],
@@ -438,35 +458,47 @@ def main():
             ranges.append((t, dur))
         t += chunk_s
     per_chunk = max(2, math.ceil(args.max_shorts * 1.5 / len(ranges)))
-    print(f"Watching the movie in {len(ranges)} part(s), up to {per_chunk} moments per part.")
+    log(f"Watching the movie in {len(ranges)} part(s), up to {per_chunk} moments per part.")
 
-    candidates = []
-    for i, (offset, length) in enumerate(ranges, 1):
-        proxy = work / f"proxy{i}.mp4"
-        try:
-            make_proxy(src, proxy, offset, length)
-            candidates += analyse_chunk(
-                client, proxy, offset, length, i, len(ranges),
-                per_chunk, args.target, args.style
-            )
-        except Exception as e:
-            print(f"  Part {i} failed: {str(e)[:200]}")
-        finally:
-            proxy.unlink(missing_ok=True)
+    candidates_cache = work / "candidates.json"
+    if candidates_cache.exists():
+        candidates = json.loads(candidates_cache.read_text(encoding="utf-8"))
+        log(f"Loaded {len(candidates)} cached candidate moments.")
+    else:
+        candidates = []
+        for i, (offset, length) in enumerate(ranges, 1):
+            proxy = work / f"proxy{i}.mp4"
+            try:
+                make_proxy(src, proxy, offset, length)
+                candidates += analyse_chunk(
+                    client, proxy, offset, length, i, len(ranges),
+                    per_chunk, args.target, args.style
+                )
+            except Exception as e:
+                log(f"  Part {i} failed: {str(e)[:200]}")
+            finally:
+                proxy.unlink(missing_ok=True)
+            if i < len(ranges):
+                time.sleep(10)
+        candidates_cache.write_text(json.dumps(candidates, ensure_ascii=False, indent=2), encoding="utf-8")
 
     chosen = select_shorts(candidates, args.max_shorts)
-    print(f"\nMaking {len(chosen)} Short(s).")
+    log(f"\nMaking {len(chosen)} Short(s).")
     if not chosen:
         sys.exit("Gemini did not find any usable moments.")
 
     made = 0
     for n, short in enumerate(chosen, 1):
-        print(f"\nShort {n}/{len(chosen)} (score {short['score']}): {short['title']}")
+        log(f"\nShort {n}/{len(chosen)} (score {short['score']}): {short['title']}")
         out_file = out_dir / f"short_{n:02}.mp4"
+        if out_file.exists() and out_file.stat().st_size > 0:
+            log(f"  Short {n} already exists, skipping.")
+            made += 1
+            continue
         try:
             build_short(client, src, short, n, work, out_file, args, total_len)
         except Exception as e:
-            print(f"  Short {n} failed and was skipped: {str(e)[:200]}")
+            log(f"  Short {n} failed and was skipped: {str(e)[:200]}")
             out_file.unlink(missing_ok=True)
             continue
         meta = {
@@ -480,11 +512,9 @@ def main():
         )
         made += 1
 
-    shutil.rmtree(work, ignore_errors=True)
-
     if not made:
         sys.exit("No Short could be finished.")
-    print(f"\nDone! {made} Short(s) saved in {out_dir}")
+    log(f"\nDone! {made} Short(s) saved in {out_dir}")
 
 
 if __name__ == "__main__":

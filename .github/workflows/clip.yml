@@ -70,7 +70,7 @@ jobs:
           STYLE: ${{ inputs.style || 'gripping, energetic storyteller' }}
         run: |
           mkdir -p output
-          python clipforge.py work_in/video.mp4 --target "$TARGET" --max-shorts "$MAX_SHORTS" --voice "$VOICE" --style "$STYLE" --out-dir output
+          python -u clipforge.py work_in/video.mp4 --target "$TARGET" --max-shorts "$MAX_SHORTS" --voice "$VOICE" --style "$STYLE" --out-dir output
 
       - name: Upload to YouTube
         if: steps.pick.outputs.has_job == 'true'

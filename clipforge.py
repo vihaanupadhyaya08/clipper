@@ -7,16 +7,32 @@ Usage:
     python clipforge.py movie.mp4
     python clipforge.py movie.mp4 --max-shorts 8 --target 45 --voice Puck
 """
-import argparse, base64, json, math, os, shutil, subprocess, sys, time, wave
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+import wave
 from pathlib import Path
 
 from google import genai
 from google.genai import types
 
 ANALYSIS_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
-TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts",
-              "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"]
-RETRY_WAITS = [20, 45, 90]
+TTS_MODELS = [
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
+]
+# Short backoffs + jitter so transient 429/503s fail over to backup models quickly
+RETRY_WAITS = [2, 5, 10]
 
 
 # ---------------------------------------------------------------- helpers
@@ -44,22 +60,34 @@ def hms(t):
 
 
 def video_duration(path):
-    out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-               "-of", "default=nw=1:nk=1", str(path)])
+    out = run([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=nw=1:nk=1", str(path)
+    ])
     return float(out.strip())
 
 
 def transient(msg):
     msg = str(msg)
-    return any(k in msg for k in ("429", "500", "503", "504", "RESOURCE_EXHAUSTED",
-                                  "UNAVAILABLE", "overloaded", "high demand", "DEADLINE"))
+    return any(k in msg for k in (
+        "429", "500", "503", "504", "RESOURCE_EXHAUSTED",
+        "UNAVAILABLE", "overloaded", "high demand", "DEADLINE", "timed out"
+    ))
+
+
+def sleep_with_jitter(base_wait):
+    delay = base_wait + random.uniform(0.2, 1.5)
+    print(f"  waiting {delay:.1f}s and retrying...")
+    time.sleep(delay)
 
 
 def make_proxy(src, dst, start, dur):
-    """Small low-fps copy of one part of the movie for Gemini to watch."""
-    run(["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
-         "-vf", "scale=-2:360,fps=2", "-c:v", "libx264", "-crf", "34", "-preset", "veryfast",
-         "-c:a", "aac", "-b:a", "48k", "-ac", "1", str(dst)])
+    """Fast low-fps proxy of one part of the movie for Gemini to watch."""
+    run([
+        "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
+        "-vf", "scale=-2:360,fps=2", "-c:v", "libx264", "-crf", "34", "-preset", "ultrafast",
+        "-c:a", "aac", "-b:a", "48k", "-ac", "1", str(dst)
+    ])
 
 
 # ---------------------------------------------------------------- analysis
@@ -68,17 +96,19 @@ def ask(client, model, contents, lowres):
     if lowres:
         kw["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_LOW
     resp = client.models.generate_content(
-        model=model, contents=contents, config=types.GenerateContentConfig(**kw))
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(**kw),
+    )
     return resp.text
 
 
 def generate_json(client, contents):
     last, lowres = None, True
     for model in ANALYSIS_MODELS:
-        for wait in [0] + RETRY_WAITS:
+        for idx, wait in enumerate([0] + RETRY_WAITS):
             if wait:
-                print(f"  waiting {wait}s and retrying...")
-                time.sleep(wait)
+                sleep_with_jitter(wait)
             try:
                 return ask(client, model, contents, lowres)
             except Exception as e:
@@ -92,20 +122,34 @@ def generate_json(client, contents):
                 print(f"  {model} failed: {str(last)[:150]}")
                 if not transient(last):
                     break
+                # After 2 retries on the primary model, move to fallback model
+                if model == ANALYSIS_MODELS[0] and idx >= 2:
+                    break
     raise last
+
+
+def wait_for_file_active(client, file_obj, max_wait=120):
+    deadline = time.monotonic() + max_wait
+    poll = 2.0
+    while file_obj.state.name == "PROCESSING":
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for uploaded video to finish processing.")
+        time.sleep(poll)
+        poll = min(5.0, poll * 1.25)
+        file_obj = client.files.get(name=file_obj.name)
+    return file_obj
 
 
 def analyse_chunk(client, proxy, offset, length, idx, total_chunks, per_chunk, target, style):
     print(f"Uploading part {idx}/{total_chunks} to Gemini...")
     f = client.files.upload(file=str(proxy))
-    while f.state.name == "PROCESSING":
-        time.sleep(5)
-        f = client.files.get(name=f.name)
-    if f.state.name != "ACTIVE":
-        print("  Gemini could not process this part - skipping it.")
-        return []
+    try:
+        f = wait_for_file_active(client, f)
+        if f.state.name != "ACTIVE":
+            print("  Gemini could not process this part - skipping it.")
+            return []
 
-    prompt = f"""You are a viral short-form video editor.
+        prompt = f"""You are a viral short-form video editor.
 This video is part {idx} of {total_chunks} of a longer movie. It starts at {hms(offset)} of the full film.
 All timestamps you give must be relative to THIS clip, in MM:SS format.
 
@@ -128,13 +172,13 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
   "score" (1-10),
   "scenes" (list of objects with "start", "end" in MM:SS and "narration")."""
 
-    try:
         text = generate_json(client, [f, prompt])
     finally:
         try:
             client.files.delete(name=f.name)
         except Exception:
             pass
+
     try:
         data = json.loads(text)
     except Exception:
@@ -161,9 +205,12 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
             score = float(sh.get("score", 5))
         except Exception:
             score = 5.0
-        out.append({"title": str(sh.get("title", "")).strip(),
-                    "description": str(sh.get("description", "")).strip(),
-                    "score": score, "scenes": scenes})
+        out.append({
+            "title": str(sh.get("title", "")).strip(),
+            "description": str(sh.get("description", "")).strip(),
+            "score": score,
+            "scenes": scenes,
+        })
     print(f"  found {len(out)} moments in part {idx}")
     return out
 
@@ -185,7 +232,7 @@ def select_shorts(candidates, max_shorts):
 
 # ---------------------------------------------------------------- voice
 def tts_new(client, model, text, voice, style):
-    """Gemini 3.8 TTS models (Interactions API). Returns a WAV file as bytes."""
+    """Gemini 3.8 TTS models (Interactions API). Returns WAV bytes."""
     interaction = client.interactions.create(
         model=model,
         input=[{
@@ -227,18 +274,21 @@ def tts(client, text, voice, style, out_wav):
                 data = tts_new(client, model, text, voice, style)
             else:
                 data = tts_old(client, model, text, voice, style)
-            if data[:4] == b"RIFF":  # already a WAV file
+
+            if data[:4] == b"RIFF":
                 Path(out_wav).write_bytes(data)
-            else:  # raw 16-bit PCM, 24 kHz, mono
+            else:
                 with wave.open(str(out_wav), "wb") as w:
                     w.setnchannels(1)
                     w.setsampwidth(2)
                     w.setframerate(24000)
                     w.writeframes(data)
+
             with wave.open(str(out_wav), "rb") as w:
                 dur = w.getnframes() / w.getframerate()
+
             TTS_MODELS.remove(model)
-            TTS_MODELS.insert(0, model)  # remember the one that works
+            TTS_MODELS.insert(0, model)
             return dur
         except Exception as e:
             msgs.append(f"{model}: {str(e)[:150]}")
@@ -250,8 +300,7 @@ def speak(client, text, voice, style, out_wav):
     last = None
     for wait in [0] + RETRY_WAITS:
         if wait:
-            print(f"  voice busy, waiting {wait}s...")
-            time.sleep(wait)
+            sleep_with_jitter(wait)
         try:
             return tts(client, text, voice, style, out_wav)
         except Exception as e:
@@ -286,38 +335,66 @@ def write_srt(text, duration, path, words_per_chunk=3):
 def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume):
     vf = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
     if captions:
-        style = ("FontName=Arial,FontSize=11,Bold=1,PrimaryColour=&H00FFFFFF,"
-                 "OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=260")
+        style = (
+            "FontName=Arial,FontSize=11,Bold=1,PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=260"
+        )
         vf += f",subtitles={srt.name}:force_style='{style}'"
-    fc = (f"[0:v]{vf}[v];"
-          f"[0:a]volume={orig_volume}[a0];[1:a]volume=1.4[a1];"
-          f"[a0][a1]amix=inputs=2:duration=first:normalize=0[a]")
-    run(["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
-         "-i", str(wav), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-r", "30",
-         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)],
-        cwd=work)
+    fc = (
+        f"[0:v]{vf}[v];"
+        f"[0:a]volume={orig_volume}[a0];[1:a]volume=1.4[a1];"
+        f"[a0][a1]amix=inputs=2:duration=first:normalize=0[a]"
+    )
+    run([
+        "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
+        "-i", str(wav), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-r", "30",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)
+    ], cwd=work)
 
 
-def build_short(client, src, short, n, work, out_file, args, total_len):
-    parts = []
-    for j, sc in enumerate(short["scenes"]):
-        print(f"  scene {j + 1}/{len(short['scenes'])}  {hms(sc['start'])}  {sc['narration']}")
-        wav = work / f"s{n}_{j}.wav"
+def process_scene(client, src, sc, n, j, work, args, total_len):
+    print(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
+    wav = work / f"s{n}_{j}.wav"
+    srt = work / f"s{n}_{j}.srt"
+    seg = work / f"seg{n}_{j}.mp4"
+    try:
         ndur = speak(client, sc["narration"], args.voice, args.style, wav)
         start = max(0.0, sc["start"])
         end = min(total_len, sc["end"])
-        dur = max(end - start, ndur + 0.4)
-        dur = min(dur, total_len - start)
-        srt = work / f"s{n}_{j}.srt"
+        dur = min(max(end - start, ndur + 0.4), total_len - start)
         write_srt(sc["narration"], ndur, srt)
-        seg = work / f"seg{n}_{j}.mp4"
         build_segment(src, start, dur, wav, srt, seg, work, not args.no_captions, args.orig_volume)
-        parts.append(seg.name)
-        time.sleep(2)  # be gentle with free-tier rate limits
-    (work / f"list{n}.txt").write_text("".join(f"file '{p}'\n" for p in parts))
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"list{n}.txt",
-         "-c", "copy", str(out_file)], cwd=work)
+        return j, seg
+    finally:
+        wav.unlink(missing_ok=True)
+        srt.unlink(missing_ok=True)
+
+
+def build_short(client, src, short, n, work, out_file, args, total_len):
+    rendered = {}
+    max_workers = min(len(short["scenes"]), os.cpu_count() or 2, 4)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(process_scene, client, src, sc, n, j, work, args, total_len)
+            for j, sc in enumerate(short["scenes"])
+        ]
+        for fut in as_completed(futures):
+            j, seg = fut.result()
+            rendered[j] = seg
+
+    ordered_segs = [rendered[j] for j in sorted(rendered)]
+    list_path = work / f"list{n}.txt"
+    try:
+        list_path.write_text("".join(f"file '{p.name}'\n" for p in ordered_segs))
+        run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path.name,
+            "-c", "copy", str(out_file)
+        ], cwd=work)
+    finally:
+        list_path.unlink(missing_ok=True)
+        for seg in ordered_segs:
+            seg.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- main
@@ -353,7 +430,6 @@ def main():
         http_options=types.HttpOptions(api_version="v1beta"),
     )
 
-    # 1. split the movie into parts Gemini can watch
     chunk_s = max(60.0, args.chunk_min * 60)
     ranges, t = [], 0.0
     while t < total_len - 1:
@@ -364,26 +440,25 @@ def main():
     per_chunk = max(2, math.ceil(args.max_shorts * 1.5 / len(ranges)))
     print(f"Watching the movie in {len(ranges)} part(s), up to {per_chunk} moments per part.")
 
-    # 2. find interesting moments in every part
     candidates = []
     for i, (offset, length) in enumerate(ranges, 1):
         proxy = work / f"proxy{i}.mp4"
-        make_proxy(src, proxy, offset, length)
         try:
-            candidates += analyse_chunk(client, proxy, offset, length, i, len(ranges),
-                                        per_chunk, args.target, args.style)
+            make_proxy(src, proxy, offset, length)
+            candidates += analyse_chunk(
+                client, proxy, offset, length, i, len(ranges),
+                per_chunk, args.target, args.style
+            )
         except Exception as e:
             print(f"  Part {i} failed: {str(e)[:200]}")
-        proxy.unlink(missing_ok=True)
-        if i < len(ranges):
-            time.sleep(15)
+        finally:
+            proxy.unlink(missing_ok=True)
 
     chosen = select_shorts(candidates, args.max_shorts)
     print(f"\nMaking {len(chosen)} Short(s).")
     if not chosen:
         sys.exit("Gemini did not find any usable moments.")
 
-    # 3. voice + edit every Short
     made = 0
     for n, short in enumerate(chosen, 1):
         print(f"\nShort {n}/{len(chosen)} (score {short['score']}): {short['title']}")
@@ -394,12 +469,18 @@ def main():
             print(f"  Short {n} failed and was skipped: {str(e)[:200]}")
             out_file.unlink(missing_ok=True)
             continue
-        meta = {"title": short["title"], "description": short["description"],
-                "score": short["score"],
-                "scenes": [f"{hms(s['start'])}-{hms(s['end'])}" for s in short["scenes"]]}
+        meta = {
+            "title": short["title"],
+            "description": short["description"],
+            "score": short["score"],
+            "scenes": [f"{hms(s['start'])}-{hms(s['end'])}" for s in short["scenes"]],
+        }
         out_file.with_suffix(".json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         made += 1
+
+    shutil.rmtree(work, ignore_errors=True)
 
     if not made:
         sys.exit("No Short could be finished.")

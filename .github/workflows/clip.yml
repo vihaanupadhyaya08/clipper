@@ -8,6 +8,7 @@ on:
       video_url:
         description: "One-off link (optional). Leave empty to use the queue"
         required: false
+        default: ""
       target:
         description: "Length of each Short in seconds"
         default: "45"
@@ -35,32 +36,48 @@ concurrency:
 jobs:
   clip:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: apt-ffmpeg-${{ runner.os }}-${{ hashFiles('.github/workflows/clip.yml') }}
+
       - name: Install dependencies
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ffmpeg
-          pip install -r requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --upgrade pip -q
+          pip install -r requirements.txt -q
 
       - name: Pick next video
         id: pick
         env:
           VIDEO_URL: ${{ inputs.video_url }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
-        run: python queue_manager.py pick
+        run: |
+          for i in 1 2 3; do
+            python -u queue_manager.py pick && break
+            echo "Pick attempt $i failed, retrying..."
+            sleep 5
+          done
 
       - name: Run ClipForge
+        id: clipforge
         if: steps.pick.outputs.has_job == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -70,10 +87,15 @@ jobs:
           STYLE: ${{ inputs.style || 'gripping, energetic storyteller' }}
         run: |
           mkdir -p output
-          python -u clipforge.py work_in/video.mp4 --target "$TARGET" --max-shorts "$MAX_SHORTS" --voice "$VOICE" --style "$STYLE" --out-dir output
+          python -u clipforge.py work_in/video.mp4 \
+            --target "$TARGET" \
+            --max-shorts "$MAX_SHORTS" \
+            --voice "$VOICE" \
+            --style "$STYLE" \
+            --out-dir output
 
       - name: Upload to YouTube
-        if: steps.pick.outputs.has_job == 'true'
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -84,28 +106,33 @@ jobs:
             echo "YouTube secrets not set - skipping upload."
             exit 0
           fi
-          python upload_youtube.py output "$PRIVACY"
+          for i in 1 2 3; do
+            python -u upload_youtube.py output "$PRIVACY" && break
+            echo "Upload attempt $i failed, retrying..."
+            sleep 10
+          done
 
       - name: Save Shorts as download
-        if: steps.pick.outputs.has_job == 'true' && success()
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: shorts-${{ github.run_number }}
           path: output/*
           retention-days: 14
+          if-no-files-found: ignore
 
       - name: Mark done
-        if: steps.pick.outputs.has_job == 'true' && success()
-        run: python queue_manager.py finish
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        run: python -u queue_manager.py finish
 
       - name: Check queue
         id: more
-        if: steps.pick.outputs.has_job == 'true' && success()
-        run: python queue_manager.py remaining
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        run: python -u queue_manager.py remaining
 
       - name: Mark failed
-        if: failure() && steps.pick.outputs.has_job != 'false'
-        run: python queue_manager.py fail
+        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'failure'
+        run: python -u queue_manager.py fail
 
       - name: Save progress
         if: always()
@@ -115,13 +142,16 @@ jobs:
           git add state.json || true
           git add -A queue || true
           if ! git diff --cached --quiet; then
-            git commit -m "ClipForge progress"
-            git pull --rebase
-            git push
+            git commit -m "ClipForge progress (run #${{ github.run_number }})"
+            for i in 1 2 3 4; do
+              git pull --rebase --autostash && git push && break
+              echo "Git push attempt $i failed, retrying..."
+              sleep 5
+            done
           fi
 
       - name: Start next movie
-        if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
+        if: steps.pick.outputs.has_job == 'true' && steps.more.outputs.more == 'true' && inputs.video_url == ''
         env:
           GH_TOKEN: ${{ github.token }}
           VOICE: ${{ inputs.voice || 'Kore' }}
@@ -130,6 +160,17 @@ jobs:
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
           PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
         run: |
-          gh workflow run clip.yml --ref "${{ github.ref_name }}" \
-            -f voice="$VOICE" -f style="$STYLE" -f target="$TARGET" \
-            -f max_shorts="$MAX_SHORTS" -f privacy="$PRIVACY"
+          WORKFLOW_FILE="clip.yml"
+          if [ ! -f ".github/workflows/$WORKFLOW_FILE" ]; then
+            WORKFLOW_FILE="ClipForge"
+          fi
+          for i in 1 2 3; do
+            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" \
+              -f voice="$VOICE" \
+              -f style="$STYLE" \
+              -f target="$TARGET" \
+              -f max_shorts="$MAX_SHORTS" \
+              -f privacy="$PRIVACY" && break
+            echo "Workflow trigger attempt $i failed, retrying..."
+            sleep 5
+          done

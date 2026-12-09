@@ -36,7 +36,7 @@ concurrency:
 jobs:
   clip:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
 
@@ -49,14 +49,6 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Cache apt packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            /var/cache/apt/archives
-            /var/lib/apt/lists
-          key: apt-ffmpeg-${{ runner.os }}-${{ hashFiles('.github/workflows/clip.yml') }}
-
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
@@ -66,19 +58,16 @@ jobs:
 
       - name: Pick next video
         id: pick
+        timeout-minutes: 45
         env:
           VIDEO_URL: ${{ inputs.video_url }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
-        run: |
-          for i in 1 2 3; do
-            python -u queue_manager.py pick && break
-            echo "Pick attempt $i failed, retrying..."
-            sleep 5
-          done
+        run: python -u queue_manager.py pick
 
       - name: Run ClipForge
         id: clipforge
         if: steps.pick.outputs.has_job == 'true'
+        timeout-minutes: 300
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TARGET: ${{ inputs.target || '45' }}
@@ -92,10 +81,12 @@ jobs:
             --max-shorts "$MAX_SHORTS" \
             --voice "$VOICE" \
             --style "$STYLE" \
+            --time-budget-min 250 \
             --out-dir output
 
       - name: Upload to YouTube
         if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        continue-on-error: true
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -106,14 +97,10 @@ jobs:
             echo "YouTube secrets not set - skipping upload."
             exit 0
           fi
-          for i in 1 2 3; do
-            python -u upload_youtube.py output "$PRIVACY" && break
-            echo "Upload attempt $i failed, retrying..."
-            sleep 10
-          done
+          python -u upload_youtube.py output "$PRIVACY"
 
       - name: Save Shorts as download
-        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        if: always() && steps.pick.outputs.has_job == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: shorts-${{ github.run_number }}
@@ -122,16 +109,16 @@ jobs:
           if-no-files-found: ignore
 
       - name: Mark done
-        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
         run: python -u queue_manager.py finish
 
       - name: Check queue
         id: more
-        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
+        if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
         run: python -u queue_manager.py remaining
 
       - name: Mark failed
-        if: steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'failure'
+        if: always() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'failure'
         run: python -u queue_manager.py fail
 
       - name: Save progress
@@ -151,7 +138,7 @@ jobs:
           fi
 
       - name: Start next movie
-        if: steps.pick.outputs.has_job == 'true' && steps.more.outputs.more == 'true' && inputs.video_url == ''
+        if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
         env:
           GH_TOKEN: ${{ github.token }}
           VOICE: ${{ inputs.voice || 'Kore' }}
@@ -160,17 +147,9 @@ jobs:
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
           PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
         run: |
-          WORKFLOW_FILE="clip.yml"
-          if [ ! -f ".github/workflows/$WORKFLOW_FILE" ]; then
-            WORKFLOW_FILE="ClipForge"
-          fi
-          for i in 1 2 3; do
-            gh workflow run "$WORKFLOW_FILE" --ref "${{ github.ref_name }}" \
-              -f voice="$VOICE" \
-              -f style="$STYLE" \
-              -f target="$TARGET" \
-              -f max_shorts="$MAX_SHORTS" \
-              -f privacy="$PRIVACY" && break
-            echo "Workflow trigger attempt $i failed, retrying..."
-            sleep 5
-          done
+          gh workflow run clip.yml --ref "${{ github.ref_name }}" \
+            -f voice="$VOICE" \
+            -f style="$STYLE" \
+            -f target="$TARGET" \
+            -f max_shorts="$MAX_SHORTS" \
+            -f privacy="$PRIVACY"

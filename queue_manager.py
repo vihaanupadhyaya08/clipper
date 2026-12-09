@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 STATE = Path("state.json")
@@ -20,7 +21,7 @@ WORK = Path("work_in")
 JOB = WORK / "job.json"
 EXT = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 MAX_FAILS = 3
-DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
+DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "1800"))  # seconds per download attempt
 
 
 def load():
@@ -38,7 +39,7 @@ def set_output(key, value):
     if out:
         with open(out, "a") as f:
             f.write(f"{key}={value}\n")
-    print(f"{key}={value}")
+    print(f"{key}={value}", flush=True)
 
 
 def candidates():
@@ -84,7 +85,8 @@ def download_youtube(url):
     finally:
         cookie_file.unlink(missing_ok=True)
     for p in WORK.glob("video.*"):
-        if p.name != "video.mp4":
+        # the finished file is video.<ext>; skip leftovers like video.f137.mp4 or .part files
+        if p.name != "video.mp4" and p.name.count(".") == 1 and p.suffix.lower() in EXT:
             p.replace(WORK / "video.mp4")
             break
 
@@ -121,20 +123,23 @@ def pick():
             kind, item = k, i
             break
         if item is None:
-            print("Queue is empty - nothing to do.")
+            print("Queue is empty - nothing to do.", flush=True)
             set_output("has_job", "false")
             return
 
     JOB.write_text(json.dumps({"kind": kind, "item": item}))
-    print(f"Next video ({kind}): {item}")
-    try:
-        download("link" if kind == "manual" else kind, item)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError, OSError) as exc:
-        print(f"Download failed for {item}: {exc}")
-        if kind != "manual":
-            fail()
-        set_output("has_job", "false")
-        return
+    print(f"Next video ({kind}): {item}", flush=True)
+
+    for attempt in (1, 2):
+        try:
+            download("link" if kind == "manual" else kind, item)
+            break
+        except Exception as exc:
+            print(f"Download attempt {attempt} failed: {exc}", flush=True)
+            if attempt == 2:
+                fail()  # counts once, after both attempts
+                sys.exit("Could not download this video - the run stops here so you can see why.")
+            time.sleep(10)
 
     set_output("has_job", "true")
 
@@ -157,7 +162,7 @@ def finish():
     save(s)
     if j["kind"] == "file":
         Path(j["item"]).unlink(missing_ok=True)
-    print("Marked as done.")
+    print("Marked as done.", flush=True)
 
 
 def fail():
@@ -167,7 +172,7 @@ def fail():
     s = load()
     s["failed"][j["item"]] = s["failed"].get(j["item"], 0) + 1
     save(s)
-    print(f"Marked as failed ({s['failed'][j['item']]}/{MAX_FAILS}).")
+    print(f"Marked as failed ({s['failed'][j['item']]}/{MAX_FAILS}).", flush=True)
 
 
 def remaining():
@@ -176,7 +181,7 @@ def remaining():
         1 for _, i in candidates()
         if i not in s["done"] and s["failed"].get(i, 0) < MAX_FAILS
     )
-    print(f"{n} movie(s) still waiting in the queue.")
+    print(f"{n} movie(s) still waiting in the queue.", flush=True)
     set_output("more", "true" if n else "false")
 
 

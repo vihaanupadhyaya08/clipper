@@ -1,11 +1,15 @@
 {
   "done": [
     "https://drive.google.com/file/d/1hvOQ0N0NPiUNANCXlhGHUdXAGqgvzp76/view?usp=drivesdk",
-    "https://drive.google.com/file/d/1dzgK3ExoXU-NqzmNTYL2SFL674KbNr--/view?usp=drivesdk"
+    "https://drive.google.com/file/d/1dzgK3ExoXU-NqzmNTYL2SFL674KbNr--/view?usp=drivesdk",
+    "https://drive.google.com/file/d/1OBvJJlsaR89_wxJoY8RlQdaykBnsOd89/view?usp=drivesdk"
   ],
   "failed": {
     "https://youtu.be/j5GxlFxdcbQ?si=r0RYCAtMVp4jgUte": 1,
     "https://drive.google.com/file/d/1jX6qowQUw513fsdub_EZtc8B4SvPovQH/view?usp=drivesdk": 2,
     "https://drive.google.com/file/d/1j1-QRb_GHAuzdP-EUCZihbo0QF4rcOz5/view?usp=drivesdk": 3
+  },
+  "uploads": {
+    "2026-12-10": 5
   }
 }

@@ -203,16 +203,20 @@ Find up to {per_chunk} of the most gripping, self-contained moments in this part
 (action, conflict, emotion, twists, big reveals, funny moments). Skip slow parts, credits and filler.
 If nothing in this part is interesting, return an empty list.
 
-Each moment becomes ONE vertical Short of about {target} seconds made of 2 to 5 scenes, in chronological order.
-There are two kinds of scene:
+Each moment becomes ONE vertical Short of about {target} seconds made of 3 to 6 scenes, in chronological order.
+The narrator talks through the Short. There are two kinds of scene:
 - "narrate": 4 to 20 seconds. The narrator speaks over it. Write the narration in the style of: {style}.
   Natural spoken English, punchy, no emojis, about 2.5 words per second. Build curiosity without spoiling the ending.
   The FIRST scene of every Short must be a "narrate" scene that opens with a strong hook.
-- "original": 3 to 15 seconds. The narrator stays SILENT and the movie's own dialogue plays.
-  Use it ONLY for genuinely powerful, influential or quotable lines (a great one-liner, the peak of a speech,
-  an unforgettable reply). Start just before the line begins and end right after it finishes so the line is complete.
+- "original": 2 to 8 seconds. The narrator PAUSES and only the movie's own dialogue is heard, then the narrator continues.
+  Be VERY strict: use it only for a line that is truly iconic, powerful or unforgettable (a legendary one-liner,
+  the peak of a speech, a line people quote). If no line is that good, use NO "original" scene at all.
+  Most Shorts should have none or one, never more than two.
+  The scene covers ONLY the line itself: start just before the line begins and end right after it finishes.
   Put the exact words of the line in "line".
-Use 0 to 2 "original" scenes per Short, and only when the line is really worth hearing. Most scenes are "narrate".
+  Put it directly between two "narrate" scenes from the same stretch of footage: the narrate scene before it ends
+  exactly when the line starts, and the narrate scene after it starts exactly when the line ends, so the footage
+  runs without a jump. The narration before the line should set it up in one short sentence and never repeat it.
 Moments must NOT overlap each other.
 Give each Short a score from 1 to 10 for how likely it is to keep viewers watching.
 
@@ -251,8 +255,9 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
             narr = str(sc.get("narration", "")).strip()
             line = str(sc.get("line", "")).strip()
             if original:
-                if e - s < 2:
+                if e - s < 1.5:
                     continue
+                e = min(e, s + 10)  # a pause for one line, never a whole scene
             elif e - s < 3 or not narr:
                 continue
             scenes.append({"start": s + offset, "end": e + offset, "original": original,
@@ -464,9 +469,38 @@ def add_music(video_in, music, out_file, work, volume):
     ], cwd=work, timeout_sec=300)
 
 
+def smooth_scenes(scenes):
+    """Make the footage around an 'original line' run without a jump or a repeat:
+    the scene before it ends where the line starts, the scene after starts where it ends."""
+    for i, sc in enumerate(scenes):
+        if not sc.get("original"):
+            continue
+        if i > 0 and not scenes[i - 1].get("original"):
+            prev = scenes[i - 1]
+            if abs(prev["end"] - sc["start"]) <= 3.0 and sc["start"] - prev["start"] >= 3.0:
+                prev["end"] = sc["start"]
+                prev["tight"] = True   # narration must finish before the line starts
+        if i + 1 < len(scenes) and not scenes[i + 1].get("original"):
+            nxt = scenes[i + 1]
+            if abs(nxt["start"] - sc["end"]) <= 3.0 and nxt["end"] - sc["end"] >= 3.0:
+                nxt["start"] = sc["end"]
+
+
+def fit_wav(wav, ndur, window, work):
+    """Speed the narration up a little (at most 1.35x) so it is finished before the line starts."""
+    room = window - 0.25
+    if ndur <= room or room < 1.0:
+        return wav, ndur
+    rate = min(ndur / room, 1.35)
+    fitted = wav.with_name(wav.stem + "_fit.wav")
+    run(["ffmpeg", "-y", "-i", str(wav), "-filter:a", f"atempo={rate:.3f}",
+         "-t", f"{room:.2f}", str(fitted)], cwd=work, timeout_sec=60)
+    return fitted, min(ndur / rate, room)
+
+
 def process_scene(client, src, sc, n, j, work, args, total_len):
     if sc.get("original"):
-        log(f"  scene {j + 1}: {hms(sc['start'])} - ORIGINAL LINE (narrator silent): {sc.get('line', '')}")
+        log(f"  scene {j + 1}: {hms(sc['start'])} - NARRATOR PAUSES FOR THIS LINE: {sc.get('line', '')}")
     else:
         log(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
     wav = work / f"s{n}_{j}.wav"
@@ -487,17 +521,24 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
                           (not args.no_captions) and bool(line), args.dialogue_volume)
         else:
             ndur = speak(client, sc["narration"], args.voice, args.style, wav)
-            dur = min(max(end - start, ndur + 0.4), total_len - start)
+            window = end - start
+            if sc.get("tight"):
+                wav, ndur = fit_wav(wav, ndur, window, work)
+                dur = min(window, total_len - start)  # never run into the line that follows
+            else:
+                dur = min(max(window, ndur + 0.4), total_len - start)
             write_srt(sc["narration"], ndur, srt)
             build_segment(src, start, dur, wav, srt, seg, work, not args.no_captions, args.orig_volume)
         log(f"  scene {j + 1}: done")
         return j, seg
     finally:
         wav.unlink(missing_ok=True)
+        wav.with_name(wav.stem + "_fit.wav").unlink(missing_ok=True)
         srt.unlink(missing_ok=True)
 
 
 def build_short(client, src, short, n, work, out_file, args, total_len):
+    smooth_scenes(short["scenes"])
     rendered = {}
     max_workers = max(1, min(len(short["scenes"]), os.cpu_count() or 2, 2))
     pool = ThreadPoolExecutor(max_workers=max_workers)

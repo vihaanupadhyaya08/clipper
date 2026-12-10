@@ -70,6 +70,7 @@ jobs:
         timeout-minutes: 300
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           TARGET: ${{ inputs.target || '45' }}
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
           VOICE: ${{ inputs.voice || 'Kore' }}

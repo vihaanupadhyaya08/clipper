@@ -19,6 +19,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -44,6 +46,15 @@ SMALL_TIMEOUT = 60     # seconds: tiny calls (file status, delete)
 
 T0 = time.monotonic()
 TTS_FREEZES = {}  # model -> how many times it froze
+
+# ElevenLabs "Adam" (deep, confident American narrator). Used when ELEVENLABS_API_KEY is set.
+ELEVEN_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "pNInz6obpgDQGcFmaJgB")
+ELEVEN_MODEL = os.environ.get("ELEVENLABS_MODEL", "eleven_multilingual_v2")
+ELEVEN_OFF = {"value": False}  # switched on if the key is wrong or the credits run out
+
+CAP_FONT = "Montserrat"
+CAP_GOLD = "&H0000D7FF&"      # highlight colour for narration words (gold)
+CAP_RED = "&H002D5BFF&"       # highlight colour for the movie's own quoted lines
 
 
 def log(msg):
@@ -294,6 +305,38 @@ def select_shorts(candidates, max_shorts):
 
 
 # ---------------------------------------------------------------- voice
+def eleven_enabled():
+    return bool(os.environ.get("ELEVENLABS_API_KEY", "").strip()) and not ELEVEN_OFF["value"]
+
+
+def tts_eleven(text, out_wav, work):
+    """ElevenLabs text-to-speech (Adam). Returns the length of the audio in seconds."""
+    url = (f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVEN_VOICE_ID}"
+           f"?output_format=mp3_44100_128")
+    body = json.dumps({
+        "text": text,
+        "model_id": ELEVEN_MODEL,
+        "voice_settings": {"stability": 0.45, "similarity_boost": 0.8,
+                           "style": 0.35, "use_speaker_boost": True},
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "xi-api-key": os.environ["ELEVENLABS_API_KEY"].strip(),
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg",
+    })
+    with urllib.request.urlopen(req, timeout=TTS_TIMEOUT) as r:
+        audio = r.read()
+    mp3 = Path(out_wav).with_suffix(".mp3")
+    mp3.write_bytes(audio)
+    try:
+        run(["ffmpeg", "-y", "-i", str(mp3), "-ar", "24000", "-ac", "1", str(out_wav)],
+            cwd=work, timeout_sec=60)
+    finally:
+        mp3.unlink(missing_ok=True)
+    with wave.open(str(out_wav), "rb") as w:
+        return w.getnframes() / w.getframerate()
+
+
 def tts_new(client, model, text, voice, style):
     """Gemini 3.8 TTS models (Interactions API). Returns WAV bytes."""
     interaction = client.interactions.create(
@@ -331,6 +374,24 @@ def tts_old(client, model, text, voice, style):
 
 def tts(client, text, voice, style, out_wav):
     msgs = []
+    if eleven_enabled():
+        try:
+            return with_timeout(tts_eleven, TTS_TIMEOUT + 15, text, out_wav, Path(out_wav).parent)
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "ignore")[:160]
+            except Exception:
+                pass
+            log(f"  ElevenLabs error {e.code}: {detail}")
+            if e.code in (401, 402, 403) or "quota" in detail.lower():
+                ELEVEN_OFF["value"] = True
+                log("  ElevenLabs is not usable right now (key or credits) - using the Gemini voice instead.")
+            else:
+                msgs.append(f"elevenlabs: {e.code}")
+        except Exception as e:
+            log(f"  ElevenLabs failed: {str(e)[:150]}")
+            msgs.append(f"elevenlabs: {str(e)[:150]}")
     for model in list(TTS_MODELS):
         try:
             if "3.8" in model:
@@ -384,38 +445,92 @@ def speak(client, text, voice, style, out_wav):
 
 
 # ---------------------------------------------------------------- video
-def srt_time(t):
-    ms = int(round((t - int(t)) * 1000))
-    t = int(t)
-    return f"{t // 3600:02}:{(t % 3600) // 60:02}:{t % 60:02},{ms:03}"
+def ass_time(t):
+    cs = int(round(max(0.0, t) * 100))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    sec, cs = divmod(rem, 100)
+    return f"{h}:{m:02}:{sec:02}.{cs:02}"
 
 
-def write_srt(text, duration, path, words_per_chunk=3):
-    words = text.split()
-    chunks = [" ".join(words[i:i + words_per_chunk]) for i in range(0, len(words), words_per_chunk)]
-    if not chunks:
-        Path(path).write_text("")
+def clean_word(w):
+    return w.replace("{", "").replace("}", "").replace("\\", "").upper()
+
+
+def chunk_words(words, max_words=3, max_chars=14):
+    chunks, cur = [], []
+    for w in words:
+        cur.append(w)
+        text = " ".join(cur)
+        if len(cur) >= max_words or len(text) >= max_chars or w.endswith((".", "!", "?", ",", ":", ";")):
+            chunks.append(cur)
+            cur = []
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def write_ass(text, duration, path, highlight=CAP_GOLD):
+    """Catchy captions: big bold words, a few at a time, the spoken word lights up and each
+    group pops in. Word timing is spread by word length across the length of the scene."""
+    words = [clean_word(w) for w in text.split() if clean_word(w)]
+    head = (
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n"
+        "ScaledBorderAndShadow: yes\nWrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Cap,{CAP_FONT},96,&H00FFFFFF,&H0000D7FF,&H00000000,&H96000000,-1,0,0,0,100,100,1,0,1,10,5,2,70,70,620,1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    if not words or duration <= 0:
+        Path(path).write_text(head, encoding="utf-8")
         return
-    total = sum(len(c) for c in chunks)
-    t, lines = 0.0, []
-    for i, c in enumerate(chunks, 1):
-        d = duration * len(c) / total
-        lines.append(f"{i}\n{srt_time(t)} --> {srt_time(t + d)}\n{c.upper()}\n")
+    weights = [len(w) + 2 for w in words]
+    total = float(sum(weights))
+    times, t = [], 0.0
+    for w in weights:
+        d = duration * w / total
+        times.append((t, t + d))
         t += d
-    Path(path).write_text("\n".join(lines), encoding="utf-8")
+    lines, idx = [], 0
+    for chunk in chunk_words(words):
+        first = True
+        for k in range(len(chunk)):
+            st, en = times[idx + k]
+            shown = []
+            for m, w in enumerate(chunk):
+                shown.append(f"{{\\c{highlight}}}{w}{{\\r}}" if m == k else w)
+            pop = "{\\fscx86\\fscy86\\t(0,110,\\fscx106\\fscy106)\\t(110,200,\\fscx100\\fscy100)}" if first else ""
+            first = False
+            lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(en)},Cap,,0,0,0,,{pop}{' '.join(shown)}")
+        idx += len(chunk)
+    Path(path).write_text(head + "\n".join(lines) + "\n", encoding="utf-8")
+
+
+def ensure_fonts():
+    """Best effort: install the Montserrat font for the captions (skipped if it is not possible)."""
+    try:
+        have = subprocess.run(["fc-list"], capture_output=True, text=True, timeout=20).stdout.lower()
+        if "montserrat" in have or not (shutil.which("sudo") and shutil.which("apt-get")):
+            return
+        log("Installing the caption font (Montserrat)...")
+        subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "-qq", "fonts-montserrat"],
+                       capture_output=True, timeout=180)
+        subprocess.run(["fc-cache", "-f"], capture_output=True, timeout=60)
+    except Exception:
+        pass
 
 
 def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume):
     vf = "crop=ih*9/16:ih,scale=1080:1920,setsar=1"
     if captions:
-        style = (
-            "FontName=Arial,FontSize=11,Bold=1,PrimaryColour=&H00FFFFFF,"
-            "OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=260"
-        )
-        vf += f",subtitles={srt.name}:force_style='{style}'"
+        vf += f",subtitles={srt.name}"
     cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src)]
     if wav is None:  # original dialogue scene: no narrator, movie audio at full volume
-        fc = f"[0:v]{vf}[v];[0:a]volume={orig_volume}[a]"
+        # lift quiet movie dialogue so the line is clearly heard over the music
+        fc = f"[0:v]{vf}[v];[0:a]volume={orig_volume},dynaudnorm=f=250:g=9:p=0.9:m=8[a]"
     else:
         cmd += ["-i", str(wav)]
         fc = (
@@ -431,17 +546,22 @@ def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume):
 
 # ---------------------------------------------------------------- music
 def pick_music(path_arg):
+    """Find a music file: the music/ folder first, then anywhere in the repo."""
     exts = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
     if not path_arg:
         return None
     p = Path(path_arg)
     if p.is_file():
-        return p
+        return p.resolve()  # absolute, because ffmpeg runs from another folder
+    found = []
     if p.is_dir():
-        files = sorted(f for f in p.iterdir() if f.suffix.lower() in exts)
-        if files:
-            return random.choice(files)
-    return None
+        found = [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in exts]
+    if not found:
+        skip = {"clipper_work", "output", "work_in", ".git", ".github", "__pycache__"}
+        for f in Path(".").rglob("*"):
+            if f.is_file() and f.suffix.lower() in exts and not (set(f.parts) & skip):
+                found.append(f)
+    return random.choice(sorted(found)).resolve() if found else None
 
 
 def add_music(video_in, music, out_file, work, volume):
@@ -457,7 +577,7 @@ def add_music(video_in, music, out_file, work, volume):
     fc = (
         f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={volume}[m];"
         f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[v1][v2];"
-        f"[m][v1]sidechaincompress=threshold=0.005:ratio=20:attack=15:release=500:makeup=1[duck];"
+        f"[m][v1]sidechaincompress=threshold=0.01:ratio=2:attack=30:release=900:makeup=1[duck];"
         f"[v2][duck]amix=inputs=2:duration=first:normalize=0,"
         f"afade=t=out:st={fade_at:.2f}:d=1.5[a]"
     )
@@ -504,7 +624,7 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
     else:
         log(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
     wav = work / f"s{n}_{j}.wav"
-    srt = work / f"s{n}_{j}.srt"
+    srt = work / f"s{n}_{j}.ass"
     seg = work / f"seg{n}_{j}.mp4"
     if seg.exists() and seg.stat().st_size > 0:
         log(f"  scene {j + 1}: already rendered, skipping.")
@@ -516,7 +636,7 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
         if sc.get("original"):
             dur = min(max(end - start, 1.0), total_len - start)
             line = sc.get("line", "")
-            write_srt(line, dur, srt)
+            write_ass(line, dur, srt, CAP_RED)
             build_segment(src, start, dur, None, srt, seg, work,
                           (not args.no_captions) and bool(line), args.dialogue_volume)
         else:
@@ -527,7 +647,7 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
                 dur = min(window, total_len - start)  # never run into the line that follows
             else:
                 dur = min(max(window, ndur + 0.4), total_len - start)
-            write_srt(sc["narration"], ndur, srt)
+            write_ass(sc["narration"], ndur, srt)
             build_segment(src, start, dur, wav, srt, seg, work, not args.no_captions, args.orig_volume)
         log(f"  scene {j + 1}: done")
         return j, seg
@@ -574,6 +694,7 @@ def build_short(client, src, short, n, work, out_file, args, total_len):
                 log(f"  could not add music ({str(e)[:120]}) - saving without it.")
                 shutil.copy(joined, out_file)
         else:
+            log("  NO MUSIC FILE FOUND - saving without music. Upload an mp3 to the music folder.")
             shutil.copy(joined, out_file)
     finally:
         joined.unlink(missing_ok=True)
@@ -598,7 +719,7 @@ def main():
                     help="volume of the movie's own dialogue in 'original line' scenes")
     ap.add_argument("--music", default="music",
                     help="music file or folder (default: the music/ folder; empty = no music)")
-    ap.add_argument("--music-volume", type=float, default=0.25,
+    ap.add_argument("--music-volume", type=float, default=0.20,
                     help="background music level when nobody is speaking")
     ap.add_argument("--time-budget-min", type=float, default=0,
                     help="stop starting new Shorts after this many minutes (0 = no limit)")
@@ -609,6 +730,18 @@ def main():
         sys.exit("Set the GEMINI_API_KEY environment variable first.")
     if not shutil.which("ffmpeg"):
         sys.exit("FFmpeg not found. Install it and try again.")
+
+    if eleven_enabled():
+        log(f"Voice: ElevenLabs Adam (voice id {ELEVEN_VOICE_ID}), Gemini voice {args.voice} as backup")
+    else:
+        log(f"Voice: Gemini {args.voice} (no ELEVENLABS_API_KEY set)")
+    m = pick_music(args.music)
+    if m:
+        log(f"Music: found {m} - it will play under every Short")
+    else:
+        log("Music: NO MUSIC FILE FOUND (looked in the music folder and the rest of the repo) - Shorts will have no music")
+    if not args.no_captions:
+        ensure_fonts()
 
     src = Path(args.video).resolve()
     work = Path("clipper_work").resolve()

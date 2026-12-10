@@ -38,10 +38,12 @@ RETRY_WAITS = [5, 15, 30, 60]
 # Hard limits so a frozen network call can never hang the whole job
 UPLOAD_TIMEOUT = 600   # seconds: uploading one part of the movie to Gemini
 ASK_TIMEOUT = 900      # seconds: Gemini watching one part
-TTS_TIMEOUT = 90       # seconds: one voice line
+TTS_TIMEOUT = 60       # seconds: one voice line (per model)
+SPEAK_BUDGET = 420     # seconds: give up on one voice line after this long in total
 SMALL_TIMEOUT = 60     # seconds: tiny calls (file status, delete)
 
 T0 = time.monotonic()
+TTS_FREEZES = {}  # model -> how many times it froze
 
 
 def log(msg):
@@ -201,20 +203,25 @@ Find up to {per_chunk} of the most gripping, self-contained moments in this part
 (action, conflict, emotion, twists, big reveals, funny moments). Skip slow parts, credits and filler.
 If nothing in this part is interesting, return an empty list.
 
-Each moment becomes ONE vertical Short of about {target} seconds made of 1 to 4 scenes:
-- scenes are in chronological order, 4 to 20 seconds each
-- the first scene must open with a strong hook
-- moments must NOT overlap each other
-For every scene write a narration line in the style of: {style}.
-Narration is natural spoken English, punchy, no emojis, about 2.5 words per second of the scene.
-Build curiosity without spoiling the ending.
+Each moment becomes ONE vertical Short of about {target} seconds made of 2 to 5 scenes, in chronological order.
+There are two kinds of scene:
+- "narrate": 4 to 20 seconds. The narrator speaks over it. Write the narration in the style of: {style}.
+  Natural spoken English, punchy, no emojis, about 2.5 words per second. Build curiosity without spoiling the ending.
+  The FIRST scene of every Short must be a "narrate" scene that opens with a strong hook.
+- "original": 3 to 15 seconds. The narrator stays SILENT and the movie's own dialogue plays.
+  Use it ONLY for genuinely powerful, influential or quotable lines (a great one-liner, the peak of a speech,
+  an unforgettable reply). Start just before the line begins and end right after it finishes so the line is complete.
+  Put the exact words of the line in "line".
+Use 0 to 2 "original" scenes per Short, and only when the line is really worth hearing. Most scenes are "narrate".
+Moments must NOT overlap each other.
 Give each Short a score from 1 to 10 for how likely it is to keep viewers watching.
 
 Return ONLY JSON: an object with key "shorts", a list of objects with keys:
   "title" (catchy, under 70 characters),
   "description" (2 short sentences plus 3 hashtags, include #shorts),
   "score" (1-10),
-  "scenes" (list of objects with "start", "end" in MM:SS and "narration")."""
+  "scenes" (list of objects with "type" ("narrate" or "original"), "start", "end" in MM:SS,
+            "narration" for narrate scenes, "line" for original scenes)."""
 
         text = generate_json(client, [f, prompt])
     finally:
@@ -239,10 +246,17 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
                 e = min(length, to_seconds(sc["end"]))
             except Exception:
                 continue
+            kind = str(sc.get("type") or sc.get("mode") or "narrate").lower()
+            original = kind.startswith("orig")
             narr = str(sc.get("narration", "")).strip()
-            if e - s < 3 or not narr:
+            line = str(sc.get("line", "")).strip()
+            if original:
+                if e - s < 2:
+                    continue
+            elif e - s < 3 or not narr:
                 continue
-            scenes.append({"start": s + offset, "end": e + offset, "narration": narr})
+            scenes.append({"start": s + offset, "end": e + offset, "original": original,
+                           "narration": narr, "line": line})
         if not scenes:
             continue
         try:
@@ -339,22 +353,29 @@ def tts(client, text, voice, style, out_wav):
             msgs.append(f"{model}: {str(e)[:150]}")
             log(f"  Voice model {model} failed: {str(e)[:150]}")
             if isinstance(e, TimeoutError):
-                break  # connection is frozen; retry later instead of trying every model now
+                TTS_FREEZES[model] = TTS_FREEZES.get(model, 0) + 1
+                if TTS_FREEZES[model] >= 2 and model in TTS_MODELS:
+                    TTS_MODELS.remove(model)
+                    TTS_MODELS.append(model)
+                    log(f"  {model} keeps freezing - moved to the back of the list.")
     raise RuntimeError(" | ".join(msgs))
 
 
 def speak(client, text, voice, style, out_wav):
     last = None
-    for wait in [0] + RETRY_WAITS:
+    deadline = time.monotonic() + SPEAK_BUDGET
+    for wait in [0, 5, 20, 45]:
         if wait:
             sleep_with_jitter(wait)
+        if time.monotonic() > deadline:
+            break
         try:
             return tts(client, text, voice, style, out_wav)
         except Exception as e:
             last = e
             if not transient(e):
                 break
-    raise last
+    raise last or TimeoutError("voice line took too long")
 
 
 # ---------------------------------------------------------------- video
@@ -387,21 +408,67 @@ def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume):
             "OutlineColour=&H00000000,Outline=2,Alignment=2,MarginV=260"
         )
         vf += f",subtitles={srt.name}:force_style='{style}'"
+    cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src)]
+    if wav is None:  # original dialogue scene: no narrator, movie audio at full volume
+        fc = f"[0:v]{vf}[v];[0:a]volume={orig_volume}[a]"
+    else:
+        cmd += ["-i", str(wav)]
+        fc = (
+            f"[0:v]{vf}[v];"
+            f"[0:a]volume={orig_volume}[a0];[1:a]volume=1.4[a1];"
+            f"[a0][a1]amix=inputs=2:duration=first:normalize=0[a]"
+        )
+    cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-r", "30",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)]
+    run(cmd, cwd=work, timeout_sec=300)
+
+
+# ---------------------------------------------------------------- music
+def pick_music(path_arg):
+    exts = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
+    if not path_arg:
+        return None
+    p = Path(path_arg)
+    if p.is_file():
+        return p
+    if p.is_dir():
+        files = sorted(f for f in p.iterdir() if f.suffix.lower() in exts)
+        if files:
+            return random.choice(files)
+    return None
+
+
+def add_music(video_in, music, out_file, work, volume):
+    """Loop the music under the whole Short. It ducks (gets quiet) while anyone speaks
+    and comes back up in the gaps, so the dialogue stays clear and nothing feels empty."""
+    dur = video_duration(video_in)
+    try:
+        mlen = video_duration(music)
+    except Exception:
+        mlen = 0.0
+    off = random.uniform(0, max(0.0, mlen - dur - 2)) if mlen > dur + 4 else 0.0
+    fade_at = max(0.0, dur - 1.5)
     fc = (
-        f"[0:v]{vf}[v];"
-        f"[0:a]volume={orig_volume}[a0];[1:a]volume=1.4[a1];"
-        f"[a0][a1]amix=inputs=2:duration=first:normalize=0[a]"
+        f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={volume}[m];"
+        f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[v1][v2];"
+        f"[m][v1]sidechaincompress=threshold=0.005:ratio=20:attack=15:release=500:makeup=1[duck];"
+        f"[v2][duck]amix=inputs=2:duration=first:normalize=0,"
+        f"afade=t=out:st={fade_at:.2f}:d=1.5[a]"
     )
     run([
-        "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
-        "-i", str(wav), "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-r", "30",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)
+        "ffmpeg", "-y", "-i", str(video_in),
+        "-stream_loop", "-1", "-ss", f"{off:.2f}", "-t", f"{dur + 2:.2f}", "-i", str(music),
+        "-filter_complex", fc, "-map", "0:v", "-map", "[a]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.2f}", str(out_file)
     ], cwd=work, timeout_sec=300)
 
 
 def process_scene(client, src, sc, n, j, work, args, total_len):
-    log(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
+    if sc.get("original"):
+        log(f"  scene {j + 1}: {hms(sc['start'])} - ORIGINAL LINE (narrator silent): {sc.get('line', '')}")
+    else:
+        log(f"  scene {j + 1}: {hms(sc['start'])} - {sc['narration']}")
     wav = work / f"s{n}_{j}.wav"
     srt = work / f"s{n}_{j}.srt"
     seg = work / f"seg{n}_{j}.mp4"
@@ -410,12 +477,19 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
         return j, seg
     time.sleep(0.5 * j)  # avoid bursting the voice quota from parallel workers
     try:
-        ndur = speak(client, sc["narration"], args.voice, args.style, wav)
         start = max(0.0, sc["start"])
         end = min(total_len, sc["end"])
-        dur = min(max(end - start, ndur + 0.4), total_len - start)
-        write_srt(sc["narration"], ndur, srt)
-        build_segment(src, start, dur, wav, srt, seg, work, not args.no_captions, args.orig_volume)
+        if sc.get("original"):
+            dur = min(max(end - start, 1.0), total_len - start)
+            line = sc.get("line", "")
+            write_srt(line, dur, srt)
+            build_segment(src, start, dur, None, srt, seg, work,
+                          (not args.no_captions) and bool(line), args.dialogue_volume)
+        else:
+            ndur = speak(client, sc["narration"], args.voice, args.style, wav)
+            dur = min(max(end - start, ndur + 0.4), total_len - start)
+            write_srt(sc["narration"], ndur, srt)
+            build_segment(src, start, dur, wav, srt, seg, work, not args.no_captions, args.orig_volume)
         log(f"  scene {j + 1}: done")
         return j, seg
     finally:
@@ -443,13 +517,25 @@ def build_short(client, src, short, n, work, out_file, args, total_len):
 
     ordered_segs = [rendered[j] for j in sorted(rendered)]
     list_path = work / f"list{n}.txt"
+    joined = work / f"joined{n}.mp4"
     try:
         list_path.write_text("".join(f"file '{p.name}'\n" for p in ordered_segs))
         run([
             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path.name,
-            "-c", "copy", str(out_file)
+            "-c", "copy", str(joined)
         ], cwd=work, timeout_sec=180)
+        music = pick_music(args.music)
+        if music:
+            try:
+                add_music(joined, music, out_file, work, args.music_volume)
+                log(f"  music added: {music.name}")
+            except Exception as e:
+                log(f"  could not add music ({str(e)[:120]}) - saving without it.")
+                shutil.copy(joined, out_file)
+        else:
+            shutil.copy(joined, out_file)
     finally:
+        joined.unlink(missing_ok=True)
         list_path.unlink(missing_ok=True)
         for seg in ordered_segs:
             seg.unlink(missing_ok=True)
@@ -467,6 +553,12 @@ def main():
     ap.add_argument("--style", default="gripping, energetic storyteller", help="narration/voice style")
     ap.add_argument("--no-captions", action="store_true")
     ap.add_argument("--orig-volume", type=float, default=0.15, help="movie audio volume under the voice")
+    ap.add_argument("--dialogue-volume", type=float, default=1.0,
+                    help="volume of the movie's own dialogue in 'original line' scenes")
+    ap.add_argument("--music", default="music",
+                    help="music file or folder (default: the music/ folder; empty = no music)")
+    ap.add_argument("--music-volume", type=float, default=0.25,
+                    help="background music level when nobody is speaking")
     ap.add_argument("--time-budget-min", type=float, default=0,
                     help="stop starting new Shorts after this many minutes (0 = no limit)")
     ap.add_argument("--out-dir", default="output")

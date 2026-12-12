@@ -17,10 +17,10 @@ on:
         default: "6"
       voice:
         description: "Gemini voice (Kore, Puck, Charon, Fenrir, Aoede...)"
-        default: "Kore"
+        default: "Orus"
       style:
         description: "Narration style"
-        default: "gripping, energetic storyteller"
+        default: "deep, calm, ominous cinematic narrator"
       privacy:
         description: "YouTube privacy (private, unlisted, public)"
         default: "private"
@@ -73,8 +73,8 @@ jobs:
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           TARGET: ${{ inputs.target || '45' }}
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
-          VOICE: ${{ inputs.voice || 'Kore' }}
-          STYLE: ${{ inputs.style || 'gripping, energetic storyteller' }}
+          VOICE: ${{ inputs.voice || 'Orus' }}
+          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
         run: |
           mkdir -p output
           python -u clipforge.py work_in/video.mp4 \
@@ -142,8 +142,8 @@ jobs:
         if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
         env:
           GH_TOKEN: ${{ github.token }}
-          VOICE: ${{ inputs.voice || 'Kore' }}
-          STYLE: ${{ inputs.style || 'gripping, energetic storyteller' }}
+          VOICE: ${{ inputs.voice || 'Orus' }}
+          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
           TARGET: ${{ inputs.target || '45' }}
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
           PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}

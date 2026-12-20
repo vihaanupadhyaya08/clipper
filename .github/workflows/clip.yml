@@ -15,12 +15,15 @@ on:
       max_shorts:
         description: "Most Shorts to make from each movie"
         default: "6"
+      full_story:
+        description: "Also make one long video with the whole story (on or off)"
+        default: "on"
       voice:
-        description: "Gemini voice (Kore, Puck, Charon, Fenrir, Aoede...)"
-        default: "Orus"
+        description: "Gemini voice (Algenib, Charon, Orus, Alnilam, Fenrir...)"
+        default: "Algenib"
       style:
         description: "Narration style"
-        default: "deep, calm, ominous cinematic narrator"
+        default: "heavy, deep, slow and ominous cinematic narrator"
       privacy:
         description: "YouTube privacy (private, unlisted, public)"
         default: "private"
@@ -73,13 +76,15 @@ jobs:
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
           TARGET: ${{ inputs.target || '45' }}
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
-          VOICE: ${{ inputs.voice || 'Orus' }}
-          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
+          FULL_STORY: ${{ inputs.full_story || 'on' }}
+          VOICE: ${{ inputs.voice || 'Algenib' }}
+          STYLE: ${{ inputs.style || 'heavy, deep, slow and ominous cinematic narrator' }}
         run: |
           mkdir -p output
           python -u clipforge.py work_in/video.mp4 \
             --target "$TARGET" \
             --max-shorts "$MAX_SHORTS" \
+            --full-story "$FULL_STORY" \
             --voice "$VOICE" \
             --style "$STYLE" \
             --time-budget-min 250 \
@@ -103,10 +108,12 @@ jobs:
       - name: Save Shorts as download
         if: always() && steps.pick.outputs.has_job == 'true'
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: shorts-${{ github.run_number }}
           path: output/*
-          retention-days: 14
+          retention-days: 3
+          compression-level: 0
           if-no-files-found: ignore
 
       - name: Mark done
@@ -142,13 +149,15 @@ jobs:
         if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
         env:
           GH_TOKEN: ${{ github.token }}
-          VOICE: ${{ inputs.voice || 'Orus' }}
-          STYLE: ${{ inputs.style || 'deep, calm, ominous cinematic narrator' }}
+          VOICE: ${{ inputs.voice || 'Algenib' }}
+          STYLE: ${{ inputs.style || 'heavy, deep, slow and ominous cinematic narrator' }}
           TARGET: ${{ inputs.target || '45' }}
           MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
+          FULL_STORY: ${{ inputs.full_story || 'on' }}
           PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
         run: |
           gh workflow run clip.yml --ref "${{ github.ref_name }}" \
+            -f full_story="$FULL_STORY" \
             -f voice="$VOICE" \
             -f style="$STYLE" \
             -f target="$TARGET" \

@@ -42,9 +42,10 @@ for video in videos:
         break
     meta_file = video.with_suffix(".json")
     meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists() else {}
+    is_full_story = video.stem.startswith("full_story")
     title = (meta.get("title") or video.stem.replace("_", " "))[:95]
-    description = meta.get("description") or "#shorts"
-    if "#shorts" not in description.lower():
+    description = meta.get("description") or ("" if is_full_story else "#shorts")
+    if not is_full_story and "#shorts" not in description.lower():
         description += " #shorts"
     body = {
         "snippet": {"title": title, "description": description, "categoryId": "24"},

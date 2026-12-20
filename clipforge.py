@@ -60,7 +60,8 @@ ELEVEN_OFF = {"value": False}  # switched on if the key is wrong or the credits 
 
 OUT = {"w": 1080, "h": 1080}   # output frame: square by default (1:1)
 SRC = {"w": 1920, "h": 1080}   # the movie's own frame size, read at start
-VOICE_DEPTH = {"value": 0.94}  # 1.0 = off. Lowers the Gemini voice a little so it sounds deeper
+ENC = {"crf": 19, "maxrate": "5M"}   # video quality: lower crf = better picture (bigger file)
+VOICE_DEPTH = {"value": 0.90}  # 1.0 = off. Lowers the Gemini voice a little so it sounds deeper
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 MOOD_LIST = ("dark", "tense", "action", "emotional")
 
@@ -152,6 +153,7 @@ def crop_filter(dur, focus):
     sw, sh = SRC["w"], SRC["h"]
     ar = OUT["w"] / OUT["h"]
     f0, f1 = focus if focus else (0.5, 0.5)
+    cw = sw
     if sw / sh >= ar:  # movie is wider than the frame: slide left/right
         ch = sh - (sh % 2)
         cw = min(sw, int(ch * ar) // 2 * 2)
@@ -166,7 +168,8 @@ def crop_filter(dur, focus):
         cw = sw - (sw % 2)
         ch = min(sh, int(cw / ar) // 2 * 2)
         crop = f"crop={cw}:{ch}:0:{(sh - ch) // 2}"
-    return f"{crop},scale={OUT['w']}:{OUT['h']},setsar=1"
+    sharpen = ",unsharp=5:5:0.5:3:3:0.0" if cw < OUT["w"] else ""   # only when the picture is enlarged
+    return f"{crop},scale={OUT['w']}:{OUT['h']}:flags=lanczos{sharpen},setsar=1"
 
 
 def caption_layout():
@@ -249,16 +252,57 @@ def wait_for_file_active(client, file_obj, max_wait=180):
     return file_obj
 
 
-def analyse_chunk(client, proxy, offset, length, idx, total_chunks, per_chunk, target, style):
+def parse_scenes(raw_scenes, length, offset):
+    """Turn Gemini's scene list into clean scene dicts (times relative to the whole movie)."""
+    scenes = []
+    for sc in raw_scenes or []:
+        try:
+            s = max(0.0, to_seconds(sc["start"]))
+            e = min(length, to_seconds(sc["end"]))
+        except Exception:
+            continue
+        kind = str(sc.get("type") or sc.get("mode") or "narrate").lower()
+        original = kind.startswith("orig")
+        narr = str(sc.get("narration", "")).strip()
+        line = str(sc.get("line", "")).strip()
+        if original:
+            if e - s < 1.5:
+                continue
+            e = min(e, s + 10)  # a pause for one line, never a whole scene
+        elif e - s < 3 or not narr:
+            continue
+        focus = None
+        try:
+            raw = sc.get("focus")
+            vals = [float(v) for v in (raw if isinstance(raw, (list, tuple)) else [raw])]
+            if vals:
+                scale = 1.0 if max(vals) <= 1.0 else 100.0
+                focus = (min(1.0, max(0.0, vals[0] / scale)), min(1.0, max(0.0, vals[-1] / scale)))
+        except Exception:
+            focus = None
+        scenes.append({"start": s + offset, "end": e + offset, "original": original,
+                       "narration": narr, "line": line, "focus": focus})
+    return scenes
+
+
+def analyse_chunk(client, proxy, offset, length, idx, total_chunks, per_chunk, target, style,
+                  recap_seconds=0, story_so_far=""):
+    """Returns (short moments, recap scenes) for this part of the movie."""
     log(f"Uploading part {idx}/{total_chunks} to Gemini...")
     f = with_timeout(client.files.upload, UPLOAD_TIMEOUT, file=str(proxy))
+    shorts_text, recap_text, errors = None, None, []
     try:
         f = wait_for_file_active(client, f)
         if f.state.name != "ACTIVE":
             log("  Gemini could not process this part - skipping it.")
-            return []
+            return [], []
 
         shape = "square" if OUT["h"] <= OUT["w"] else "tall vertical strip"
+        focus_rule = f"""Every scene also has "focus": [x_start, x_end], the horizontal position of the MAIN POINT OF INTEREST in the frame
+at the start and at the end of the scene, from 0 (left edge) to 100 (right edge): the face, character, creature or
+action the viewer must see (the one the narration or the line is about). The video is cropped to a {shape} around it,
+so be accurate. Use the same number twice if it does not move. Never leave the point of interest near an edge unless
+it really is there."""
         prompt = f"""You are a viral short-form video editor.
 This video is part {idx} of {total_chunks} of a longer movie. It starts at {hms(offset)} of the full film.
 All timestamps you give must be relative to THIS clip, in MM:SS format.
@@ -279,9 +323,12 @@ THE HOOK DECIDES EVERYTHING. Viewers swipe away within 2 seconds unless the star
 - After the cold open the story starts from the beginning of the moment and builds fast. Cut every bit of dead air.
 - The last scene ends on a cliffhanger or on a line that flows straight back into the hook, so people watch again.
 
-Each moment becomes ONE vertical Short of about {target} seconds made of 4 to 7 scenes.
+RETENTION: keep the energy rising. Scenes are short (3 to 12 seconds), every scene must add something new
+(a reveal, a threat, a twist), and you cut away before the energy drops.
+
+Each moment becomes ONE Short of about {target} seconds made of 4 to 8 scenes.
 The narrator talks through the Short. There are two kinds of scene:
-- "narrate": 3 to 20 seconds. The narrator speaks over it. Write the narration in the style of: {style}.
+- "narrate": 3 to 12 seconds. The narrator speaks over it. Write the narration in the style of: {style}.
   Natural spoken English, punchy, no emojis, about 2.5 words per second. Build curiosity without spoiling the ending.
 - "original": 2 to 8 seconds. The narrator PAUSES and only the movie's own dialogue is heard, then the narrator continues.
   Be VERY strict: use it only for a line that is truly iconic, powerful or unforgettable (a legendary one-liner,
@@ -292,11 +339,7 @@ The narrator talks through the Short. There are two kinds of scene:
   Put it directly between two "narrate" scenes from the same stretch of footage: the narrate scene before it ends
   exactly when the line starts, and the narrate scene after it starts exactly when the line ends, so the footage
   runs without a jump. The narration before the line should set it up in one short sentence and never repeat it.
-Every scene also has "focus": [x_start, x_end], the horizontal position of the MAIN POINT OF INTEREST in the frame
-at the start and at the end of the scene, from 0 (left edge) to 100 (right edge): the face, character, creature or
-action the viewer must see (the one the narration or the line is about). The video is cropped to a {shape} around it,
-so be accurate. Use the same number twice if it does not move. Never leave the point of interest near an edge unless
-it really is there.
+{focus_rule}
 Moments must NOT overlap each other.
 Give each Short a score from 1 to 10 for how likely it is to keep viewers watching.
 
@@ -310,67 +353,108 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
   "scenes" (the cold open first, then the rest; each an object with "type" ("narrate" or "original"), "start", "end" in MM:SS,
             "focus" [x_start, x_end] from 0 to 100, "narration" for narrate scenes, "line" for original scenes)."""
 
-        text = generate_json(client, [f, prompt])
+        try:
+            shorts_text = generate_json(client, [f, prompt])
+        except Exception as e:
+            errors.append(e)
+            log(f"  moments for part {idx} failed: {str(e)[:150]}")
+
+        if recap_seconds > 0:
+            context = (f'Story so far (the narration already written for earlier parts): "{story_so_far}". '
+                       "Continue from there without repeating it."
+                       if story_so_far else "This is the very beginning of the film.")
+            start_rule = ("- This is the START of the film: the first scene is a cold open from the most gripping "
+                          "moment of this part with a one-sentence hook, then set up the world and the characters.\n"
+                          if idx == 1 else "")
+            end_rule = ("- This is the END of the film: finish the whole story with the ending and a closing line "
+                        "that leaves viewers thinking.\n" if idx == total_chunks else "")
+            recap_prompt = f"""You are the narrator of a "full story" movie recap video.
+This clip is part {idx} of {total_chunks} of the film. It starts at {hms(offset)} of the full film.
+All timestamps you give must be relative to THIS clip, in MM:SS format.
+{context}
+
+Tell the story of THIS part, in order, so that all the parts together form one clear, gripping story of the whole film.
+{start_rule}{end_rule}- Pick the scenes that carry the plot: key events, reveals, turning points and their consequences.
+  About {int(recap_seconds)} seconds of footage in total for this part. Cut dead air, keep the pace fast.
+- "narrate" scenes are 4 to 14 seconds. Write the narration in the style of: {style}. About 2.5 words per second.
+  Explain what is happening, why it matters and what is at stake. Do not describe what is obvious on screen.
+  No filler, no emojis. Keep names and facts consistent with the story so far.
+- "original" scenes are 2 to 8 seconds: the narrator pauses and the movie's own dialogue plays. Use it only for a
+  truly iconic, powerful line, and put the exact words in "line". Most parts have none.
+{focus_rule}
+
+Return ONLY JSON: an object with key "scenes", a list of objects with "type" ("narrate" or "original"),
+"start", "end" in MM:SS, "focus" [x_start, x_end] from 0 to 100, and "narration" or "line"."""
+            try:
+                recap_text = generate_json(client, [f, recap_prompt])
+            except Exception as e:
+                errors.append(e)
+                log(f"  story recap for part {idx} failed: {str(e)[:150]}")
+        if shorts_text is None and recap_text is None and errors:
+            raise errors[0]
     finally:
         try:
             with_timeout(client.files.delete, SMALL_TIMEOUT, name=f.name)
         except Exception:
             pass
 
-    try:
-        data = json.loads(text)
-    except Exception:
-        log("  Could not read Gemini's answer for this part - skipping it.")
-        return []
-    items = data if isinstance(data, list) else data.get("shorts", [])
-
     out = []
-    for sh in items:
-        scenes = []
-        for sc in sh.get("scenes", []):
-            try:
-                s = max(0.0, to_seconds(sc["start"]))
-                e = min(length, to_seconds(sc["end"]))
-            except Exception:
-                continue
-            kind = str(sc.get("type") or sc.get("mode") or "narrate").lower()
-            original = kind.startswith("orig")
-            narr = str(sc.get("narration", "")).strip()
-            line = str(sc.get("line", "")).strip()
-            if original:
-                if e - s < 1.5:
-                    continue
-                e = min(e, s + 10)  # a pause for one line, never a whole scene
-            elif e - s < 3 or not narr:
-                continue
-            focus = None
-            try:
-                raw = sc.get("focus")
-                vals = [float(v) for v in (raw if isinstance(raw, (list, tuple)) else [raw])]
-                if vals:
-                    scale = 1.0 if max(vals) <= 1.0 else 100.0
-                    focus = (min(1.0, max(0.0, vals[0] / scale)), min(1.0, max(0.0, vals[-1] / scale)))
-            except Exception:
-                focus = None
-            scenes.append({"start": s + offset, "end": e + offset, "original": original,
-                           "narration": narr, "line": line, "focus": focus})
-        if not scenes:
-            continue
+    if shorts_text:
         try:
-            score = float(sh.get("score", 5))
+            data = json.loads(shorts_text)
+            items = data if isinstance(data, list) else data.get("shorts", [])
         except Exception:
-            score = 5.0
-        mood = str(sh.get("mood", "dark")).strip().lower()
-        out.append({
-            "title": str(sh.get("title", "")).strip(),
-            "description": str(sh.get("description", "")).strip(),
-            "hook_text": str(sh.get("hook_text", "")).strip(),
-            "mood": mood if mood in MOOD_LIST else "dark",
-            "score": score,
-            "scenes": scenes,
-        })
-    log(f"  found {len(out)} moments in part {idx}")
-    return out
+            log("  Could not read Gemini's answer for the moments in this part.")
+            items = []
+        for sh in items:
+            scenes = parse_scenes(sh.get("scenes"), length, offset)
+            if not scenes:
+                continue
+            try:
+                score = float(sh.get("score", 5))
+            except Exception:
+                score = 5.0
+            mood = str(sh.get("mood", "dark")).strip().lower()
+            out.append({
+                "title": str(sh.get("title", "")).strip(),
+                "description": str(sh.get("description", "")).strip(),
+                "hook_text": str(sh.get("hook_text", "")).strip(),
+                "mood": mood if mood in MOOD_LIST else "dark",
+                "score": score,
+                "scenes": scenes,
+            })
+    recap = []
+    if recap_text:
+        try:
+            data = json.loads(recap_text)
+            recap = parse_scenes(data if isinstance(data, list) else data.get("scenes"), length, offset)
+        except Exception:
+            log("  Could not read Gemini's answer for the story recap of this part.")
+    log(f"  found {len(out)} moments and {len(recap)} story scenes in part {idx}")
+    return out, recap
+
+
+def make_story_meta(client, scenes, style):
+    """Title, description, hook text and mood for the full-story video, from its narration."""
+    text = " ".join(sc["narration"] for sc in scenes if sc.get("narration"))[:6000]
+    prompt = f"""Here is the narration of a movie recap video that tells the full story of a film:
+\"\"\"{text}\"\"\"
+Return ONLY JSON with keys:
+  "title": under 70 characters, creates curiosity or stakes, no plain summary, for example "The Full Story of the Thing Nobody Could Contain",
+  "description": 3 short sentences that tease the story without the final twist, then 5 hashtags,
+  "hook_text": 3 to 6 words for the first seconds on screen,
+  "mood": exactly one of "dark", "tense", "action", "emotional"."""
+    try:
+        data = json.loads(generate_json(client, [prompt]))
+        mood = str(data.get("mood", "dark")).strip().lower()
+        return {"title": str(data.get("title", "")).strip() or "The Full Story",
+                "description": str(data.get("description", "")).strip(),
+                "hook_text": str(data.get("hook_text", "")).strip(),
+                "mood": mood if mood in MOOD_LIST else "dark"}
+    except Exception as e:
+        log(f"  could not write the story title ({str(e)[:100]}) - using a plain one.")
+        return {"title": "The Full Story", "description": "The full story, told fast.",
+                "hook_text": "", "mood": "dark"}
 
 
 def overlaps(a, b):
@@ -428,7 +512,7 @@ def deepen_voice(wav_path, factor):
     wav_path = Path(wav_path)
     tmp = wav_path.with_name(wav_path.stem + "_deep.wav")
     af = (f"asetrate={int(24000 * factor)},aresample=24000,atempo={1 / factor:.4f},"
-          "equalizer=f=170:t=q:w=1:g=2.5,acompressor=threshold=0.1:ratio=3:attack=5:release=80")
+          "bass=g=4:f=110:w=0.7,equalizer=f=170:t=q:w=1:g=2,acompressor=threshold=0.1:ratio=3:attack=5:release=80")
     run(["ffmpeg", "-y", "-i", str(wav_path), "-af", af, "-ar", "24000", "-ac", "1", str(tmp)],
         timeout_sec=60)
     tmp.replace(wav_path)
@@ -650,9 +734,11 @@ def build_segment(src, start, dur, wav, srt, out, work, captions, orig_volume, f
             f"[a0][a1]amix=inputs=2:duration=first:normalize=0[a]"
         )
     cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-r", "30",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{dur:.2f}", str(out)]
-    run(cmd, cwd=work, timeout_sec=300)
+            "-c:v", "libx264", "-preset", "medium", "-crf", str(ENC["crf"]),
+            "-maxrate", ENC["maxrate"], "-bufsize", "10M", "-profile:v", "high", "-pix_fmt", "yuv420p",
+            "-r", "30", "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-t", f"{dur:.2f}", str(out)]
+    run(cmd, cwd=work, timeout_sec=900)
 
 
 # ---------------------------------------------------------------- music
@@ -685,9 +771,10 @@ def choose_music(args, mood, dur, work):
     if source in ("auto", "generated"):
         if make_bed is None:
             return None, "beds.py is missing from the repo"
-        bed = work / f"bed_{mood}_{int(dur)}.wav"
+        bed_len = min(int(dur) + 4, 120)   # long videos loop a 2-minute bed
+        bed = work / f"bed_{mood}_{bed_len}.wav"
         if not bed.exists():
-            make_bed(mood, dur + 4, bed)
+            make_bed(mood, bed_len, bed)
         return bed.resolve(), f"generated {mood} music"
     return None, "no music file found"
 
@@ -707,14 +794,23 @@ def add_music(video_in, music, out_file, work, volume):
         f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[v1][v2];"
         f"[m][v1]sidechaincompress=threshold=0.015:ratio=1.6:attack=30:release=400:makeup=1[duck];"
         f"[v2][duck]amix=inputs=2:duration=first:normalize=0,"
-        f"afade=t=out:st={fade_at:.2f}:d=1.5[a]"
+        f"afade=t=out:st={fade_at:.2f}:d=1.5,loudnorm=I=-14:TP=-1.5:LRA=9,aresample=44100[a]"
     )
     run([
         "ffmpeg", "-y", "-i", str(video_in),
         "-stream_loop", "-1", "-ss", f"{off:.2f}", "-t", f"{dur + 2:.2f}", "-i", str(music),
         "-filter_complex", fc, "-map", "0:v", "-map", "[a]",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.2f}", str(out_file)
-    ], cwd=work, timeout_sec=300)
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        "-t", f"{dur:.2f}", str(out_file)
+    ], cwd=work, timeout_sec=900)
+
+
+def master_without_music(video_in, out_file, work):
+    """No music: still even out the loudness so every video sounds punchy and consistent."""
+    run(["ffmpeg", "-y", "-i", str(video_in), "-map", "0:v", "-map", "0:a",
+         "-af", "loudnorm=I=-14:TP=-1.5:LRA=9,aresample=44100",
+         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_file)],
+        cwd=work, timeout_sec=900)
 
 
 def smooth_scenes(scenes):
@@ -787,7 +883,7 @@ def process_scene(client, src, sc, n, j, work, args, total_len):
         srt.unlink(missing_ok=True)
 
 
-def build_short(client, src, short, n, work, out_file, args, total_len):
+def build_short(client, src, short, n, work, out_file, args, total_len, tolerant=False):
     smooth_scenes(short["scenes"])
     if short.get("hook_text") and short["scenes"] and not short["scenes"][0].get("original") \
             and not args.no_captions:
@@ -801,8 +897,15 @@ def build_short(client, src, short, n, work, out_file, args, total_len):
             for j, sc in enumerate(short["scenes"])
         ]
         for fut in as_completed(futures):
-            j, seg = fut.result()
-            rendered[j] = seg
+            try:
+                j, seg = fut.result()
+                rendered[j] = seg
+            except Exception as e:
+                if not tolerant:
+                    raise
+                log(f"  a scene failed and was left out: {str(e)[:120]}")
+        if tolerant and len(rendered) < max(1, int(0.6 * len(short["scenes"]))):
+            raise RuntimeError("too many scenes failed")
     except Exception:
         pool.shutdown(wait=False, cancel_futures=True)  # do not keep working on a lost cause
         raise
@@ -829,10 +932,10 @@ def build_short(client, src, short, n, work, out_file, args, total_len):
                 log(f"  music added: {label} (mood: {mood})")
             except Exception as e:
                 log(f"  could not add music ({str(e)[:120]}) - saving without it.")
-                shutil.copy(joined, out_file)
+                master_without_music(joined, out_file, work)
         else:
             log(f"  NO MUSIC: {label} - saving without music.")
-            shutil.copy(joined, out_file)
+            master_without_music(joined, out_file, work)
     finally:
         joined.unlink(missing_ok=True)
         list_path.unlink(missing_ok=True)
@@ -847,11 +950,16 @@ def main():
     ap.add_argument("--target", type=int, default=45, help="length of each Short in seconds")
     ap.add_argument("--max-shorts", type=int, default=6, help="most Shorts to make from this movie")
     ap.add_argument("--chunk-min", type=float, default=10, help="minutes of movie Gemini watches at once")
-    ap.add_argument("--voice", default="Orus",
+    ap.add_argument("--voice", default="Algenib",
                     help="Gemini voice: Kore, Puck, Charon, Fenrir, Aoede, Leda, Orus, Zephyr...")
-    ap.add_argument("--style", default="deep, calm, ominous cinematic narrator", help="narration/voice style")
+    ap.add_argument("--style", default="heavy, deep, slow and ominous cinematic narrator", help="narration/voice style")
     ap.add_argument("--aspect", default="square", choices=["square", "vertical"],
                     help="square = 1:1 (1080x1080), vertical = 9:16 (1080x1920)")
+    ap.add_argument("--full-story", default="on", choices=["on", "off"],
+                    help="also make one long video that tells the whole story of the movie")
+    ap.add_argument("--full-story-min", type=float, default=0,
+                    help="length of the full-story video in minutes (0 = automatic, about 12 percent of the movie)")
+    ap.add_argument("--crf", type=int, default=19, help="video quality: lower = better picture and bigger file")
     ap.add_argument("--no-captions", action="store_true")
     ap.add_argument("--orig-volume", type=float, default=0.15, help="movie audio volume under the voice")
     ap.add_argument("--dialogue-volume", type=float, default=1.0,
@@ -861,8 +969,8 @@ def main():
     ap.add_argument("--music-source", default="auto", choices=["auto", "mine", "generated", "off"],
                     help="auto = your track for the mood, else a generated one; mine = any of your tracks; "
                          "generated = always generated; off = no music")
-    ap.add_argument("--voice-depth", type=float, default=0.94,
-                    help="make the Gemini voice deeper: 0.94 = a little, 1.0 = off")
+    ap.add_argument("--voice-depth", type=float, default=0.90,
+                    help="make the Gemini voice deeper: 0.90 = heavy, 0.94 = a little, 1.0 = off")
     ap.add_argument("--music-volume", type=float, default=0.35,
                     help="background music level when nobody is speaking")
     ap.add_argument("--time-budget-min", type=float, default=0,
@@ -880,6 +988,7 @@ def main():
     else:
         log(f"Voice: Gemini {args.voice} (no ELEVENLABS_API_KEY set)")
     VOICE_DEPTH["value"] = args.voice_depth
+    ENC["crf"] = args.crf
     own = list_tracks(args.music)
     log(f"Music: source '{args.music_source}', {len(own)} of your own track(s) found, "
         f"generated music {'available' if make_bed else 'NOT available (beds.py missing)'}")
@@ -912,33 +1021,36 @@ def main():
     per_chunk = max(2, math.ceil(args.max_shorts * 1.5 / len(ranges)))
     log(f"Watching the movie in {len(ranges)} part(s), up to {per_chunk} moments per part.")
 
-    candidates_cache = work / "candidates.json"
-    if candidates_cache.exists():
-        candidates = json.loads(candidates_cache.read_text(encoding="utf-8"))
-        log(f"Loaded {len(candidates)} cached candidate moments.")
-    else:
-        candidates = []
-        for i, (offset, length) in enumerate(ranges, 1):
-            proxy = work / f"proxy{i}.mp4"
-            try:
-                make_proxy(src, proxy, offset, length)
-                candidates += analyse_chunk(
-                    client, proxy, offset, length, i, len(ranges),
-                    per_chunk, args.target, args.style
-                )
-            except Exception as e:
-                log(f"  Part {i} failed: {str(e)[:200]}")
-            finally:
-                proxy.unlink(missing_ok=True)
-            if i < len(ranges):
-                time.sleep(10)
-        if candidates:
-            candidates_cache.write_text(json.dumps(candidates, ensure_ascii=False, indent=2),
-                                        encoding="utf-8")
+    want_story = args.full_story == "on"
+    story_target = (args.full_story_min * 60 if args.full_story_min > 0
+                    else min(600.0, max(240.0, total_len * 0.12)))
+    recap_seconds = story_target / len(ranges) if want_story else 0
+    if want_story:
+        log(f"Full-story video: about {story_target / 60:.1f} minutes, built from {len(ranges)} part(s).")
+
+    candidates, story_scenes, story_so_far = [], [], ""
+    for i, (offset, length) in enumerate(ranges, 1):
+        proxy = work / f"proxy{i}.mp4"
+        try:
+            make_proxy(src, proxy, offset, length)
+            cands, recap = analyse_chunk(
+                client, proxy, offset, length, i, len(ranges),
+                per_chunk, args.target, args.style, recap_seconds, story_so_far
+            )
+            candidates += cands
+            story_scenes += recap
+            story_so_far = (story_so_far + " " + " ".join(
+                sc["narration"] for sc in recap if sc.get("narration")))[-900:].strip()
+        except Exception as e:
+            log(f"  Part {i} failed: {str(e)[:200]}")
+        finally:
+            proxy.unlink(missing_ok=True)
+        if i < len(ranges):
+            time.sleep(10)
 
     chosen = select_shorts(candidates, args.max_shorts)
     log(f"\nMaking {len(chosen)} Short(s).  (elapsed {int((time.monotonic() - T0) / 60)} min)")
-    if not chosen:
+    if not chosen and not story_scenes:
         sys.exit("Gemini did not find any usable moments.")
 
     made = 0
@@ -971,9 +1083,33 @@ def main():
         made += 1
         log(f"  Short {n} saved.")
 
-    if not made:
-        sys.exit("No Short could be finished.")
-    log(f"\nDone! {made} Short(s) saved in {out_dir}")
+    story_done = False
+    if want_story and story_scenes:
+        over = args.time_budget_min and (time.monotonic() - T0) > args.time_budget_min * 60
+        if over:
+            log("\nNo time left for the full-story video.")
+        else:
+            log(f"\nFull-story video: {len(story_scenes)} scenes  "
+                f"(elapsed {int((time.monotonic() - T0) / 60)} min)")
+            meta = make_story_meta(client, story_scenes, args.style)
+            story = {"title": meta["title"], "description": meta["description"],
+                     "hook_text": meta["hook_text"], "mood": meta["mood"], "score": 99,
+                     "scenes": story_scenes}
+            story_file = out_dir / "full_story.mp4"
+            try:
+                build_short(client, src, story, 0, work, story_file, args, total_len, tolerant=True)
+                story_file.with_suffix(".json").write_text(
+                    json.dumps({"title": story["title"], "description": story["description"]},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+                story_done = True
+                log("  Full-story video saved.")
+            except Exception as e:
+                log(f"  The full-story video failed: {str(e)[:200]}")
+                story_file.unlink(missing_ok=True)
+
+    if not made and not story_done:
+        sys.exit("No video could be finished.")
+    log(f"\nDone! {made} Short(s){' and the full-story video' if story_done else ''} saved in {out_dir}")
 
 
 if __name__ == "__main__":

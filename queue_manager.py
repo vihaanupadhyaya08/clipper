@@ -2,9 +2,11 @@
 """Picks the next movie to process and remembers what is done.
 
 Sources, in order:
-  1. video files inside the  queue/  folder (small files only)
-  2. links listed in  queue.txt  (one per line: YouTube, Google Drive or direct links)
-  3. a one-off link typed into the 'Run workflow' form (VIDEO_URL)
+  1. a one-off link typed into the 'Run workflow' form (VIDEO_URL)
+  2. video files inside the  queue/  folder (small files only)
+  3. links listed in  queue.txt  (YouTube, Google Drive or direct links)
+  4. AUTO-DISCOVERY: when the queue is empty and fewer than BACKLOG_DAYS days of videos are
+     scheduled, it finds a horror movie / short film that is free to reuse (discover.py)
 
 Usage:  python queue_manager.py pick | finish | fail | remaining
 """
@@ -14,11 +16,18 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+try:
+    import discover
+except Exception:  # discover.py missing: queue still works, auto-discovery is off
+    discover = None
 
 STATE = Path("state.json")
 WORK = Path("work_in")
 JOB = WORK / "job.json"
+CREDIT = WORK / "credit.txt"
 EXT = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 MAX_FAILS = 3
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "1800"))  # seconds per download attempt
@@ -56,6 +65,39 @@ def candidates():
                 yield "link", line
 
 
+# ------------------------------------------------------------ backlog and auto-discovery
+def backlog_days(s):
+    """How many days of scheduled videos are already waiting on YouTube."""
+    ns = s.get("next_slot")
+    if not ns:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(ns)
+    except Exception:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds() / 86400)
+
+
+def auto_allowed(s):
+    """(True, '') if ClipForge may go and find a new movie by itself right now."""
+    if discover is None:
+        return False, "off (discover.py is missing from the repo)"
+    if os.environ.get("AUTO_DISCOVER", "on").strip().lower() != "on":
+        return False, "switched off"
+    days = backlog_days(s)
+    limit = float(os.environ.get("BACKLOG_DAYS", "7"))
+    if days >= limit:
+        return False, f"not needed yet ({days:.1f} days of videos are already scheduled)"
+    today = date.today().isoformat()
+    cap = int(os.environ.get("MAX_AUTO_PER_DAY", "2"))
+    if s.get("auto_runs", {}).get(today, 0) >= cap:
+        return False, f"paused for today ({cap} movies were already found today)"
+    return True, ""
+
+
+# ------------------------------------------------------------ downloading
 def run_cmd(cmd):
     subprocess.run(
         cmd,
@@ -109,39 +151,66 @@ def download(kind, item):
         )
 
 
-def pick():
-    WORK.mkdir(exist_ok=True)
-    manual = os.environ.get("VIDEO_URL", "").strip()
-    if manual:
-        kind, item = "manual", manual
-    else:
-        s = load()
-        kind = item = None
-        for k, i in candidates():
-            if i in s["done"] or s["failed"].get(i, 0) >= MAX_FAILS:
-                continue
-            kind, item = k, i
-            break
-        if item is None:
-            print("Queue is empty - nothing to do.", flush=True)
-            set_output("has_job", "false")
-            return
-
-    JOB.write_text(json.dumps({"kind": kind, "item": item}))
-    print(f"Next video ({kind}): {item}", flush=True)
-
+def try_download(kind, item):
+    """Two attempts. Returns True on success."""
     for attempt in (1, 2):
         try:
             download("link" if kind == "manual" else kind, item)
-            break
+            return True
         except Exception as exc:
             print(f"Download attempt {attempt} failed: {exc}", flush=True)
-            if attempt == 2:
-                fail()  # counts once, after both attempts
-                sys.exit("Could not download this video - the run stops here so you can see why.")
-            time.sleep(10)
+            if attempt == 1:
+                time.sleep(10)
+    return False
 
-    set_output("has_job", "true")
+
+def pick():
+    WORK.mkdir(exist_ok=True)
+    s = load()
+    manual = os.environ.get("VIDEO_URL", "").strip()
+    attempts = []   # (kind, item, credit)
+    if manual:
+        attempts = [("manual", manual, "")]
+    else:
+        for k, i in candidates():
+            if i in s["done"] or s["failed"].get(i, 0) >= MAX_FAILS:
+                continue
+            attempts = [(k, i, "")]
+            break
+    discovered = False
+    if not attempts:
+        ok, why = auto_allowed(s)
+        if not ok:
+            print(f"Nothing to do: the queue is empty and auto-discovery is {why}.", flush=True)
+            set_output("has_job", "false")
+            return
+        found = discover.candidates(s, log=lambda m: print(m, flush=True))
+        attempts = [("link", c["url"], discover.credit_text(c)) for c in found[:3]]
+        discovered = True
+        if not attempts:
+            print("Auto-discovery found nothing new this time.", flush=True)
+            set_output("has_job", "false")
+            return
+
+    for kind, item, credit in attempts:
+        JOB.write_text(json.dumps({"kind": kind, "item": item}))
+        print(f"Next video ({kind}{', found automatically' if discovered else ''}): {item}", flush=True)
+        if try_download(kind, item):
+            if credit:
+                CREDIT.write_text(credit, encoding="utf-8")
+            if discovered:
+                s = load()
+                today = date.today().isoformat()
+                s.setdefault("auto_runs", {})
+                s["auto_runs"][today] = s["auto_runs"].get(today, 0) + 1
+                s.setdefault("discovered", []).append(item)
+                save(s)
+            set_output("has_job", "true")
+            return
+        fail()  # counts once per video, after both attempts
+        if not discovered:
+            break
+    sys.exit("Could not download this video - the run stops here so you can see why.")
 
 
 def job():
@@ -181,8 +250,11 @@ def remaining():
         1 for _, i in candidates()
         if i not in s["done"] and s["failed"].get(i, 0) < MAX_FAILS
     )
-    print(f"{n} movie(s) still waiting in the queue.", flush=True)
-    set_output("more", "true" if n else "false")
+    more = n > 0
+    if not more:
+        more, _ = auto_allowed(s)
+    print(f"{n} movie(s) waiting in the queue. Start another run: {more}", flush=True)
+    set_output("more", "true" if more else "false")
 
 
 if __name__ == "__main__":

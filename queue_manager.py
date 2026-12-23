@@ -86,6 +86,8 @@ def auto_allowed(s):
         return False, "off (discover.py is missing from the repo)"
     if os.environ.get("AUTO_DISCOVER", "on").strip().lower() != "on":
         return False, "switched off"
+    if os.environ.get("FORCE_RUN", "off").strip().lower() == "on":
+        return True, ""   # you pressed Run yourself: always find a movie, whatever is already scheduled
     days = backlog_days(s)
     limit = float(os.environ.get("BACKLOG_DAYS", "7"))
     if days >= limit:

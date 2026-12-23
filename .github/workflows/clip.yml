@@ -1,8 +1,6 @@
 name: ClipForge
 
 on:
-  schedule:
-    - cron: "0 9 * * *"
   workflow_dispatch:
     inputs:
       video_url:
@@ -10,11 +8,14 @@ on:
         required: false
         default: ""
       target:
-        description: "Length of each Short in seconds"
-        default: "45"
+        description: "Preferred length of each Short in seconds (it may go longer if the scene needs it)"
+        default: "50"
       max_shorts:
-        description: "Most Shorts to make from each movie"
-        default: "6"
+        description: "How many top-rated Shorts to make from each movie"
+        default: "10"
+      auto_discover:
+        description: "Find a free-to-use horror movie or short film by itself when the queue is empty (on or off)"
+        default: "on"
       full_story:
         description: "Also make one long video with the whole story (on or off)"
         default: "on"
@@ -25,12 +26,11 @@ on:
         description: "Narration style"
         default: "heavy, deep, slow and ominous cinematic narrator"
       privacy:
-        description: "YouTube privacy (private, unlisted, public)"
+        description: "YouTube privacy, only used when scheduling is switched off"
         default: "private"
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: clipforge
@@ -65,6 +65,11 @@ jobs:
         env:
           VIDEO_URL: ${{ inputs.video_url }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
+          AUTO_DISCOVER: ${{ inputs.auto_discover || vars.AUTO_DISCOVER || 'on' }}
+          BACKLOG_DAYS: ${{ vars.BACKLOG_DAYS || '7' }}
+          MAX_AUTO_PER_DAY: ${{ vars.MAX_AUTO_PER_DAY || '2' }}
+          FORCE_RUN: "on"
         run: python -u queue_manager.py pick
 
       - name: Run ClipForge
@@ -74,8 +79,8 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
-          TARGET: ${{ inputs.target || '45' }}
-          MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
+          TARGET: ${{ inputs.target || '50' }}
+          MAX_SHORTS: ${{ inputs.max_shorts || '10' }}
           FULL_STORY: ${{ inputs.full_story || 'on' }}
           VOICE: ${{ inputs.voice || 'Algenib' }}
           STYLE: ${{ inputs.style || 'heavy, deep, slow and ominous cinematic narrator' }}
@@ -87,6 +92,7 @@ jobs:
             --full-story "$FULL_STORY" \
             --voice "$VOICE" \
             --style "$STYLE" \
+            --music-volume 0.45 \
             --time-budget-min 250 \
             --out-dir output
 
@@ -98,6 +104,8 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
+          SCHEDULE: ${{ vars.SCHEDULE || 'on' }}
+          TOP_N: ${{ vars.TOP_N || '10' }}
         run: |
           if [ -z "$YT_REFRESH_TOKEN" ]; then
             echo "YouTube secrets not set - skipping upload."
@@ -120,11 +128,6 @@ jobs:
         if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
         run: python -u queue_manager.py finish
 
-      - name: Check queue
-        id: more
-        if: success() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'success'
-        run: python -u queue_manager.py remaining
-
       - name: Mark failed
         if: always() && steps.pick.outputs.has_job == 'true' && steps.clipforge.outcome == 'failure'
         run: python -u queue_manager.py fail
@@ -144,22 +147,3 @@ jobs:
               sleep 5
             done
           fi
-
-      - name: Start next movie
-        if: success() && steps.more.outputs.more == 'true' && inputs.video_url == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VOICE: ${{ inputs.voice || 'Algenib' }}
-          STYLE: ${{ inputs.style || 'heavy, deep, slow and ominous cinematic narrator' }}
-          TARGET: ${{ inputs.target || '45' }}
-          MAX_SHORTS: ${{ inputs.max_shorts || '6' }}
-          FULL_STORY: ${{ inputs.full_story || 'on' }}
-          PRIVACY: ${{ inputs.privacy || vars.YT_PRIVACY || 'private' }}
-        run: |
-          gh workflow run clip.yml --ref "${{ github.ref_name }}" \
-            -f full_story="$FULL_STORY" \
-            -f voice="$VOICE" \
-            -f style="$STYLE" \
-            -f target="$TARGET" \
-            -f max_shorts="$MAX_SHORTS" \
-            -f privacy="$PRIVACY"

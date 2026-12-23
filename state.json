@@ -4,7 +4,8 @@
     "https://drive.google.com/file/d/1dzgK3ExoXU-NqzmNTYL2SFL674KbNr--/view?usp=drivesdk",
     "https://drive.google.com/file/d/1OBvJJlsaR89_wxJoY8RlQdaykBnsOd89/view?usp=drivesdk",
     "https://drive.google.com/file/d/164kNcqCsAyzzynFQ2I9R7_PqKMIhR_5C/view?usp=drivesdk",
-    "https://drive.google.com/file/d/1ywblqXQicEQexPQ6V3IDaTJSIpHkkbjO/view?usp=drivesdk"
+    "https://drive.google.com/file/d/1ywblqXQicEQexPQ6V3IDaTJSIpHkkbjO/view?usp=drivesdk",
+    "https://archive.org/download/AboutBan1935/AboutBan1935_edit.mp4"
   ],
   "failed": {
     "https://youtu.be/j5GxlFxdcbQ?si=r0RYCAtMVp4jgUte": 1,
@@ -12,6 +13,14 @@
     "https://drive.google.com/file/d/1j1-QRb_GHAuzdP-EUCZihbo0QF4rcOz5/view?usp=drivesdk": 3
   },
   "uploads": {
-    "2026-12-21": 5
-  }
+    "2026-12-21": 5,
+    "2026-12-23": 2
+  },
+  "auto_runs": {
+    "2026-12-23": 1
+  },
+  "discovered": [
+    "https://archive.org/download/AboutBan1935/AboutBan1935_edit.mp4"
+  ],
+  "next_slot": "2026-12-26T09:30:00+00:00"
 }

@@ -303,13 +303,27 @@ at the start and at the end of the scene, from 0 (left edge) to 100 (right edge)
 action the viewer must see (the one the narration or the line is about). The video is cropped to a {shape} around it,
 so be accurate. Use the same number twice if it does not move. Never leave the point of interest near an edge unless
 it really is there."""
-        prompt = f"""You are a viral short-form video editor.
+        prompt = f"""You are the head editor of a viral horror and thriller channel. Your Shorts must be REALLY, REALLY engaging.
 This video is part {idx} of {total_chunks} of a longer movie. It starts at {hms(offset)} of the full film.
 All timestamps you give must be relative to THIS clip, in MM:SS format.
 
-Find up to {per_chunk} of the most gripping, self-contained moments in this part
-(action, conflict, emotion, twists, big reveals, funny moments). Skip slow parts, credits and filler.
-If nothing in this part is interesting, return an empty list.
+Find up to {per_chunk} moments in this part that would make strangers STOP scrolling and watch to the very end.
+Be ruthless: most moments are NOT good enough. Quality beats quantity. One outstanding moment is worth more than
+three decent ones, and if nothing here is truly gripping you must return an empty list.
+
+A moment is only worth picking if it has MOST of these:
+- a shocking, scary, mysterious or powerful image or sound inside its first seconds (a reveal, a jump scare,
+  a strange figure, a scream, a sudden silence, a twist),
+- rising tension and a clear PAYOFF (a reveal, a kill, an escape, a surprise, a punchline),
+- a curiosity gap: viewers must NEED to know what happens or what that thing is,
+- it makes sense on its own for someone who has never seen the film,
+- strong audio: screams, whispers, a sudden loud sound, a music swell, the silence right before a scare,
+- a line or an image people would quote, comment on or send to a friend.
+Skip slow dialogue, exposition, scenes that need earlier context, and anything without a payoff.
+
+Score every moment HONESTLY from 1 to 10 on five criteria (9 and 10 are rare, most moments are 4 to 7):
+"hook" (how hard the first seconds grab), "curiosity", "payoff", "intensity" (fear, emotion, spectacle),
+"standalone" (works without the rest of the film). Add "why": one sentence on why viewers will stay.
 
 THE HOOK DECIDES EVERYTHING. Viewers swipe away within 2 seconds unless the start grabs them:
 - Scene 1 is a COLD OPEN of 3 to 6 seconds: the single most shocking, frightening or intriguing image or moment
@@ -326,7 +340,10 @@ THE HOOK DECIDES EVERYTHING. Viewers swipe away within 2 seconds unless the star
 RETENTION: keep the energy rising. Scenes are short (3 to 12 seconds), every scene must add something new
 (a reveal, a threat, a twist), and you cut away before the energy drops.
 
-Each moment becomes ONE Short of about {target} seconds made of 4 to 8 scenes.
+Each moment becomes ONE Short. Length: aim for about {target} seconds and keep it UNDER 60 seconds whenever you can.
+Go longer (never over 3 minutes) only when the moment truly needs it. Mix the styles across the Shorts you return:
+some are ONE continuous standout scene with the narrator on top, others STITCH several of the very best scenes
+of this part together into one tight montage that tells a mini-story. Each Short has 2 to 8 scenes.
 The narrator talks through the Short. There are two kinds of scene:
 - "narrate": 3 to 12 seconds. The narrator speaks over it. Write the narration in the style of: {style}.
   Natural spoken English, punchy, no emojis, about 2.5 words per second. Build curiosity without spoiling the ending.
@@ -341,7 +358,6 @@ The narrator talks through the Short. There are two kinds of scene:
   runs without a jump. The narration before the line should set it up in one short sentence and never repeat it.
 {focus_rule}
 Moments must NOT overlap each other.
-Give each Short a score from 1 to 10 for how likely it is to keep viewers watching.
 
 Return ONLY JSON: an object with key "shorts", a list of objects with keys:
   "title" (under 60 characters. It must create curiosity or stakes with one concrete detail and must NOT be a
@@ -349,7 +365,8 @@ Return ONLY JSON: an object with key "shorts", a list of objects with keys:
   "hook_text" (3 to 6 words, see above),
   "mood" (exactly one of "dark", "tense", "action", "emotional": the feeling of the background music),
   "description" (2 short sentences plus 3 hashtags, include #shorts),
-  "score" (1-10),
+  "scores" (an object: {{"hook": 1-10, "curiosity": 1-10, "payoff": 1-10, "intensity": 1-10, "standalone": 1-10}}),
+  "why" (one sentence),
   "scenes" (the cold open first, then the rest; each an object with "type" ("narrate" or "original"), "start", "end" in MM:SS,
             "focus" [x_start, x_end] from 0 to 100, "narration" for narrate scenes, "line" for original scenes)."""
 
@@ -410,17 +427,22 @@ Return ONLY JSON: an object with key "scenes", a list of objects with "type" ("n
             scenes = parse_scenes(sh.get("scenes"), length, offset)
             if not scenes:
                 continue
-            try:
-                score = float(sh.get("score", 5))
-            except Exception:
-                score = 5.0
+            scores = rubric_scores(sh.get("scores"))
+            score = rubric_total(scores)
+            if score is None:
+                try:
+                    score = float(sh.get("score", 5))
+                except Exception:
+                    score = 5.0
             mood = str(sh.get("mood", "dark")).strip().lower()
             out.append({
+                "scores": scores,
+                "why": str(sh.get("why", "")).strip(),
                 "title": str(sh.get("title", "")).strip(),
                 "description": str(sh.get("description", "")).strip(),
                 "hook_text": str(sh.get("hook_text", "")).strip(),
                 "mood": mood if mood in MOOD_LIST else "dark",
-                "score": score,
+                "score": round(score, 2),
                 "scenes": scenes,
             })
     recap = []
@@ -459,6 +481,69 @@ Return ONLY JSON with keys:
 
 def overlaps(a, b):
     return any(x["start"] < y["end"] and y["start"] < x["end"] for x in a for y in b)
+
+
+RUBRIC_WEIGHTS = {"hook": 2.0, "curiosity": 1.5, "payoff": 1.5, "intensity": 1.0, "standalone": 1.0}
+
+
+def rubric_scores(raw):
+    out = {}
+    if isinstance(raw, dict):
+        for k in RUBRIC_WEIGHTS:
+            try:
+                out[k] = min(10.0, max(1.0, float(raw[k])))
+            except Exception:
+                pass
+    return out
+
+
+def rubric_total(scores):
+    """Weighted average of the rubric scores (the hook counts double). None if there are none."""
+    if not scores:
+        return None
+    total = sum(RUBRIC_WEIGHTS[k] * v for k, v in scores.items())
+    return total / sum(RUBRIC_WEIGHTS[k] for k in scores)
+
+
+def rerank(client, candidates):
+    """Second opinion: re-score ALL candidate moments of the movie against each other on one scale,
+    and push duplicates (the same event twice) to the bottom."""
+    if len(candidates) < 2:
+        return candidates
+    lines = []
+    for i, c in enumerate(candidates):
+        first = next((sc["narration"] for sc in c["scenes"] if sc.get("narration")), "")
+        at = hms(min(sc["start"] for sc in c["scenes"]))
+        lines.append(f'{i}. [at {at}] "{c["title"]}" | hook text: "{c["hook_text"]}" | opening line: "{first[:110]}" '
+                     f'| mood: {c["mood"]} | rubric: {c.get("scores") or "n/a"} | why: {c.get("why", "")[:140]}')
+    prompt = f"""You are the head editor of a viral horror channel. Below are {len(candidates)} candidate Shorts that all
+come from ONE movie. Each line has its position in the film, its hook, its rubric scores and why it should work.
+Re-score EVERY candidate from 1 to 10 on ONE consistent scale: how likely is it to make a stranger stop scrolling,
+watch to the end and share it? Be harsh: most should land between 3 and 7, a 9 or 10 is very rare.
+If two candidates show the same event or are nearly the same, give the weaker one a score of 1 and set
+"duplicate_of" to the index of the better one.
+
+Return ONLY JSON: {{"ranking": [{{"index": 0, "score": 6.5, "duplicate_of": null}}, ...]}} covering every index.
+
+CANDIDATES:
+""" + "\n".join(lines)
+    data = json.loads(generate_json(client, [prompt]))
+    items = data.get("ranking", data) if isinstance(data, dict) else data
+    done = 0
+    for it in items:
+        try:
+            i = int(it["index"])
+            new = min(10.0, max(1.0, float(it["score"])))
+            old = candidates[i]["score"]
+            candidates[i]["own_score"] = old
+            candidates[i]["score"] = round(0.65 * new + 0.35 * old, 2)
+            if it.get("duplicate_of") not in (None, "", i):
+                candidates[i]["score"] = 1.0
+            done += 1
+        except Exception:
+            continue
+    log(f"  re-ranked {done} of {len(candidates)} candidate moments")
+    return candidates
 
 
 def select_shorts(candidates, max_shorts):
@@ -959,6 +1044,8 @@ def main():
                     help="also make one long video that tells the whole story of the movie")
     ap.add_argument("--full-story-min", type=float, default=0,
                     help="length of the full-story video in minutes (0 = automatic, about 12 percent of the movie)")
+    ap.add_argument("--min-score", type=float, default=6.5,
+                    help="Shorts scoring below this are dropped (at least 3 are always kept)")
     ap.add_argument("--crf", type=int, default=19, help="video quality: lower = better picture and bigger file")
     ap.add_argument("--no-captions", action="store_true")
     ap.add_argument("--orig-volume", type=float, default=0.15, help="movie audio volume under the voice")
@@ -1018,7 +1105,7 @@ def main():
         if dur >= 90 or not ranges:
             ranges.append((t, dur))
         t += chunk_s
-    per_chunk = max(2, math.ceil(args.max_shorts * 1.5 / len(ranges)))
+    per_chunk = max(3, math.ceil(args.max_shorts * 2.5 / len(ranges)))
     log(f"Watching the movie in {len(ranges)} part(s), up to {per_chunk} moments per part.")
 
     want_story = args.full_story == "on"
@@ -1048,8 +1135,21 @@ def main():
         if i < len(ranges):
             time.sleep(10)
 
-    chosen = select_shorts(candidates, args.max_shorts)
-    log(f"\nMaking {len(chosen)} Short(s).  (elapsed {int((time.monotonic() - T0) / 60)} min)")
+    if candidates:
+        log(f"\nRanking {len(candidates)} candidate moments against each other...")
+        try:
+            candidates = rerank(client, candidates)
+        except Exception as e:
+            log(f"  (second ranking skipped: {str(e)[:120]})")
+    ranked = sorted(candidates, key=lambda c: c["score"], reverse=True)
+    good = [c for c in ranked if c["score"] >= args.min_score]
+    if len(good) < 3:
+        good = ranked[:3]   # never come back empty-handed
+    chosen = select_shorts(good, args.max_shorts)
+    log(f"\nMaking {len(chosen)} Short(s) from {len(candidates)} candidates.  "
+        f"(elapsed {int((time.monotonic() - T0) / 60)} min)")
+    for k, c in enumerate(chosen, 1):
+        log(f"  #{k}  score {c['score']}  {c['title']}")
     if not chosen and not story_scenes:
         sys.exit("Gemini did not find any usable moments.")
 
@@ -1075,6 +1175,8 @@ def main():
             "title": short["title"],
             "description": short["description"],
             "score": short["score"],
+            "why": short.get("why", ""),
+            "rubric": short.get("scores", {}),
             "scenes": [f"{hms(s['start'])}-{hms(s['end'])}" for s in short["scenes"]],
         }
         out_file.with_suffix(".json").write_text(
